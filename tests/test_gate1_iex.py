@@ -1,0 +1,81 @@
+"""Gate 1 checks on the real decoded IEX data (skipped until `uv run python iex.py` has run).
+
+uv run pytest tests/test_gate1_iex.py -s   # -s prints the coverage report
+"""
+import json
+from datetime import datetime, timezone
+
+import pandas as pd
+import pytest
+
+import config
+from instruments import INSTRUMENTS
+
+DERIVED = f"data/derived/{config.DATE}"
+SYMBOLS = [s for s, src in INSTRUMENTS.items() if src == "iex_hist"]
+S = 10**9
+
+
+def utc_ns(h, m):
+    return int(datetime(2026, 9, 16, h, m, tzinfo=timezone.utc).timestamp()) * S
+
+
+def load(kind, sym):
+    try:
+        return pd.read_parquet(f"{DERIVED}/{kind}_{sym}_iex.parquet")
+    except FileNotFoundError:
+        pytest.skip(f"{kind}_{sym}_iex.parquet not built yet (uv run python iex.py)")
+
+
+def test_window_is_built_from_new_york_time():
+    assert config.WINDOW_NS == (utc_ns(17, 45), utc_ns(20, 0))  # 1:45 and 4:00 PM EDT
+    assert config.ns(config.STATEMENT_ET) == utc_ns(18, 0)
+
+
+@pytest.mark.parametrize("sym", SYMBOLS)
+def test_timestamps(sym):
+    for kind in ("trades", "quotes"):
+        df = load(kind, sym)
+        ts = df.ts_utc_ns
+        assert ts.dtype == "int64" and ts.is_monotonic_increasing and len(df) > 0, kind
+        first, last = pd.to_datetime([ts.iloc[0], ts.iloc[-1]], utc=True)
+        lo, hi = pd.to_datetime(list(config.WINDOW_NS), utc=True)
+        assert lo <= first and last < hi, (kind, first, last)
+
+
+@pytest.mark.parametrize("sym", SYMBOLS)
+def test_clock_sanity_statement_burst(sym):
+    ts = pd.concat([load("trades", sym).ts_utc_ns, load("quotes", sym).ts_utc_ns])
+    per_min = (ts // (60 * S)).value_counts()
+    before = per_min.reindex(range(utc_ns(17, 45) // (60 * S), utc_ns(18, 0) // (60 * S)), fill_value=0)
+    at = per_min.get(utc_ns(18, 0) // (60 * S), 0)
+    print(f"\n{sym}: {at} events in the 2:00 PM minute vs median {before.median():.0f}/min for 1:45-1:59")
+    assert at >= 3 * before.median(), (at, before.median())
+
+
+@pytest.mark.parametrize("sym", SYMBOLS)
+def test_iex_coverage(sym):
+    lo, hi = utc_ns(18, 30), utc_ns(19, 5)
+    t = load("trades", sym).ts_utc_ns
+    q = load("quotes", sym).ts_utc_ns
+    t, q = t[(t >= lo) & (t < hi)], q[(q >= lo) & (q < hi)]
+    secs = (hi - lo) // S
+    gaps_s = t.diff().dropna() / S
+    report = {
+        "trades": len(t), "quote_updates": len(q),
+        "seconds_with_trade": round((t // S).nunique() / secs, 3),
+        "seconds_with_quote": round((q // S).nunique() / secs, 3),
+        "median_trade_gap_s": round(gaps_s.median(), 3) if len(gaps_s) else None,
+        "p90_trade_gap_s": round(gaps_s.quantile(0.9), 3) if len(gaps_s) else None,
+    }
+    print(f"\n{sym} 2:30-3:05 PM coverage: {json.dumps(report)}")
+    assert report["median_trade_gap_s"] is not None and report["median_trade_gap_s"] <= 5
+
+
+def test_no_lost_messages_in_window():
+    try:
+        stats = json.loads(open(f"{DERIVED}/iex_decode_stats.json").read())
+    except FileNotFoundError:
+        pytest.skip("iex_decode_stats.json not built yet")
+    print(f"\ndecode stats: {stats}")
+    assert stats.get("seq_gaps", 0) == 0, "IEX-TP sequence gaps: messages missing from the capture"

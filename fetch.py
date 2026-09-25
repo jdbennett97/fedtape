@@ -7,7 +7,13 @@ from pathlib import Path
 
 RAW = Path("data/raw")
 HIST_API = "https://iextrading.com/api/1.0/hist?date={ymd}"
+FED_TRANSCRIPT = "https://www.federalreserve.gov/mediacenter/files/FOMCpresconf{ymd}.pdf"
 CHUNK = 1 << 20
+USER_AGENT = "fedtape/0.1 (student research project)"  # federalreserve.gov returns 403 to urllib's default agent
+
+
+def urlopen(url, headers=None):
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})}))
 
 
 def raw_dir(date):
@@ -34,8 +40,7 @@ def download(url, dest, expected_size=None):
         with open(part, "rb") as f:
             while b := f.read(CHUNK):
                 h.update(b)
-    req = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
-    with urllib.request.urlopen(req) as r, open(part, "ab") as f:
+    with urlopen(url, {"Range": f"bytes={have}-"} if have else {}) as r, open(part, "ab") as f:
         if have and getattr(r, "status", None) != 206:
             raise IOError(f"server ignored the resume request; delete {part} and retry")
         n = have
@@ -52,7 +57,7 @@ def download(url, dest, expected_size=None):
 def fetch_iex_hist(date, feed="TOPS", version="1.6"):
     """Download IEX's free historical pcap for `date` (YYYY-MM-DD). Data provided for free by IEX."""
     ymd = date.replace("-", "")
-    with urllib.request.urlopen(HIST_API.format(ymd=ymd)) as r:
+    with urlopen(HIST_API.format(ymd=ymd)) as r:
         listing = json.load(r)
     entry = next(e for e in listing if e["feed"] == feed and e["version"] == version)
     dest = raw_dir(date) / f"{ymd}_IEXTP1_{feed}{version}.pcap.gz"
@@ -62,6 +67,18 @@ def fetch_iex_hist(date, feed="TOPS", version="1.6"):
     return dest
 
 
+def fetch_transcript(date):
+    """Download the Fed's public-domain press-conference transcript PDF for `date` (YYYY-MM-DD)."""
+    ymd = date.replace("-", "")
+    url = FED_TRANSCRIPT.format(ymd=ymd)
+    dest = raw_dir(date) / f"FOMCpresconf{ymd}.pdf"
+    sha, size = download(url, dest)
+    record(date, dest.name, sha256=sha, bytes=size, source=url,
+           fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    return dest
+
+
 if __name__ == "__main__":
     import sys
-    print(fetch_iex_hist(sys.argv[1]))
+    what, date = sys.argv[1], sys.argv[2]  # e.g. `python fetch.py transcript 2026-09-16`
+    print({"iex": fetch_iex_hist, "transcript": fetch_transcript}[what](date))

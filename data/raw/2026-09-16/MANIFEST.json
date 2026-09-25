@@ -5,6 +5,12 @@
     "sha256": "feb708b459d1a3c390cb8c5550e66bd1bad33704e43c7ea0997b5448ec6e75d7",
     "source": "https://www.googleapis.com/download/storage/v1/b/iex/o/data%2Ffeeds%2F20260916%2F20260916_IEXTP1_TOPS1.6.pcap.gz?generation=1789636683917168&alt=media"
   },
+  "FOMCpresconf20260916.pdf": {
+    "bytes": 200169,
+    "fetched_utc": "2026-09-25T03:14:46+00:00",
+    "sha256": "aa308d25613c429101f2b2ac540d5d3b38a1448cf30ebf61b6f15acd74ae927c",
+    "source": "https://www.federalreserve.gov/mediacenter/files/FOMCpresconf20260916.pdf"
+  },
   "youtube_start_test.json": {
     "fetched_utc": "2026-09-25T02:29:11+00:00",
     "sha256": "d43907878560446ff6a07f2ff95e5cc587af149d92ff2cf1e090b3b8087490b0",

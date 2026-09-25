@@ -1,0 +1,97 @@
+import gzip
+import struct
+from datetime import datetime
+
+import iex
+from config import ET
+
+# Example messages from the IEX TOPS Specification v1.66 (pp. 17, 19, 22); the spec prints times in ET.
+QUOTE_EXAMPLE = bytes.fromhex("51 00 ac63c02096866d14 5a49455854202020 e4250000 241d0f0000000000 ec1d0f0000000000 e8030000")
+TRADE_EXAMPLE = bytes.fromhex("54 00 c3dff705a2866d14 5a49455854202020 64000000 241d0f0000000000 968f060000000000")
+BREAK_EXAMPLE = bytes.fromhex("42 00 b28fa5a0ab866d14 5a49455854202020 64000000 241d0f0000000000 968f060000000000")
+
+
+def et(ns):
+    return datetime.fromtimestamp(ns // 10**9, ET).strftime("%Y-%m-%d %H:%M:%S") + f".{ns % 10**9:09d}"
+
+
+def test_spec_examples_decode_to_stated_values():
+    mtype, flags, ts, sym, bid_size, bid, ask, ask_size = iex.QUOTE.unpack(QUOTE_EXAMPLE)
+    assert (mtype, flags, sym, bid_size, bid / 1e4, ask / 1e4, ask_size) == (0x51, 0, b"ZIEXT   ", 9700, 99.05, 99.07, 1000)
+    assert et(ts) == "2016-08-23 15:30:32.572715948"
+
+    mtype, flags, ts, sym, size, price, tid = iex.TRADE.unpack(TRADE_EXAMPLE)
+    assert (mtype, flags, sym, size, price / 1e4, tid) == (0x54, 0, b"ZIEXT   ", 100, 99.05, 429974)
+    assert et(ts) == "2016-08-23 15:31:23.662974915"
+
+    mtype, _, ts, _, _, _, tid = iex.TRADE.unpack(BREAK_EXAMPLE)
+    assert (mtype, tid) == (0x42, 429974) and et(ts) == "2016-08-23 15:32:04.912754610"
+
+
+# --- a tiny synthetic capture that exercises every layer -------------------------------------------
+
+def block(btype, body):
+    body += b"\0" * (-len(body) % 4)
+    n = len(body) + 12
+    return struct.pack("<II", btype, n) + body + struct.pack("<I", n)
+
+
+def segment(first_seq, messages, session=7, proto=iex.TOPS_PROTOCOL):
+    payload = b"".join(struct.pack("<H", len(m)) + m for m in messages)
+    return iex.TP_HEADER.pack(1, 0, proto, 1, session, len(payload), len(messages), 0, first_seq, 0) + payload
+
+
+def frame(udp_payload, vlan=False):
+    ip = bytes([0x45]) + b"\0" * 8 + bytes([17]) + b"\0" * 10  # 20-byte IPv4 header, protocol 17 = UDP
+    eth = b"\0" * 12 + (b"\x81\x00\0\0" if vlan else b"") + b"\x08\x00"
+    return eth + ip + b"\0" * 8 + udp_payload
+
+
+def epb(ts_ns, pkt):
+    return block(6, struct.pack("<IIIII", 0, ts_ns >> 32, ts_ns & 0xFFFFFFFF, len(pkt), len(pkt)) + pkt)
+
+
+def trade(ts, sym, price, tid, flags=0, mtype=iex.TRADE_REPORT):
+    return iex.TRADE.pack(mtype, flags, ts, sym.ljust(8).encode(), 100, round(price * 1e4), tid)
+
+
+def quote(ts, sym, bid, ask):
+    return iex.QUOTE.pack(iex.QUOTE_UPDATE, 0, ts, sym.ljust(8).encode(), 200, round(bid * 1e4), round(ask * 1e4), 300)
+
+
+def test_decode_synthetic_capture(tmp_path):
+    t0 = 1_000 * 10**9
+    shb = block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+    idb = block(1, struct.pack("<HHI", 1, 0, 65535) + struct.pack("<HHB3x", 9, 1, 9) + struct.pack("<HH", 0, 0))  # if_tsresol = ns
+    body = [
+        epb(t0 - 60 * 10**9, frame(segment(1, [trade(t0 - 60 * 10**9, "TLT", 1.0, 1)]))),  # long before the window: skipped
+        epb(t0, frame(segment(2, [trade(t0 - 1, "TLT", 2.0, 2),  # 1 ns before t0: excluded
+                                  trade(t0 + 5, "TLT", 86.1234, 3, flags=0x20),
+                                  quote(t0 + 6, "TLT", 86.12, 86.13),
+                                  trade(t0 + 7, "MSFT", 400.0, 4)]))),
+        epb(t0 + 1, frame(segment(2, [trade(t0 + 5, "TLT", 86.1234, 3)]))),  # duplicate segment (seq 2 again)
+        epb(t0 + 2, frame(segment(10, [trade(t0 + 9, "TLT", 86.2, 5),  # seq jumped 6 -> 10: one gap of 4 messages
+                                       trade(t0 + 10, "TLT", 86.3, 6)]), vlan=True)),
+        epb(t0 + 3, frame(segment(12, [trade(t0 + 11, "TLT", 86.3, 6, mtype=iex.TRADE_BREAK)]))),  # breaks trade 6
+        epb(t0 + 4, frame(segment(1, [trade(t0 + 12, "TLT", 9.0, 7)], proto=0x8004))),  # another protocol: ignored
+    ]
+    path = tmp_path / "x_IEXTP1_TOPS1.6.pcap.gz"
+    path.write_bytes(gzip.compress(shb + idb + b"".join(body)))
+
+    trades, quotes, stats = iex.decode(path, ["TLT"], t0, t0 + 10**9, margin_ns=10**9)
+    assert trades[["ts_utc_ns", "price", "trade_id", "flags"]].values.tolist() == [[t0 + 5, 86.1234, 3, 0x20], [t0 + 9, 86.2, 5, 0]]
+    assert list(trades.columns[:5]) == ["ts_utc_ns", "price", "size", "symbol", "source"] and set(trades.source) == {"IEX"}
+    assert quotes[["ts_utc_ns", "bid", "ask", "bid_size", "ask_size"]].values.tolist() == [[t0 + 6, 86.12, 86.13, 200, 300]]
+    assert (stats["duplicate_segments"], stats["seq_gaps"], stats["seq_gap_messages"]) == (1, 1, 4)
+    assert (stats["broken_trades"], stats["non_iex_packets"], stats["packets"]) == (1, 1, 6)
+
+
+def test_truncated_file_is_an_error(tmp_path):
+    shb = block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+    path = tmp_path / "t.pcap.gz"
+    path.write_bytes(gzip.compress(shb + epb(0, frame(b""))[:-5]))
+    try:
+        list(iex.packets(path))
+        raise AssertionError("expected ValueError")
+    except ValueError as e:
+        assert "truncated" in str(e)
