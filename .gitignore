@@ -1,0 +1,15 @@
+# secrets
+.env
+
+# python / uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# data: raw and derived stay local (licensing + size); only manifests and the public-domain transcript are tracked
+data/raw/**
+!data/raw/*/
+!data/raw/*/MANIFEST.json
+!data/raw/*/FOMCpresconf*.pdf
+data/derived/

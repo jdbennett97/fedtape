@@ -1,0 +1,22 @@
+[project]
+name = "fedtape"
+version = "0.1.0"
+description = "FOMC press-conference words pinned to second-level market moves"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "faster-whisper",
+    "pypdf",
+    "pandas",
+    "pyarrow",
+    "pyaudiowpatch",
+    "nicegui",
+    "plotly",
+    "tzdata",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
