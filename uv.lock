@@ -292,7 +292,7 @@ dependencies = [
     { name = "pandas" },
     { name = "plotly" },
     { name = "pyarrow" },
-    { name = "pyaudiowpatch" },
+    { name = "pyaudiowpatch", marker = "sys_platform == 'win32'" },
     { name = "pypdf" },
     { name = "tzdata" },
 ]
@@ -309,7 +309,7 @@ requires-dist = [
     { name = "pandas" },
     { name = "plotly" },
     { name = "pyarrow" },
-    { name = "pyaudiowpatch" },
+    { name = "pyaudiowpatch", marker = "sys_platform == 'win32'" },
     { name = "pypdf" },
     { name = "tzdata" },
 ]

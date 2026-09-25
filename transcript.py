@@ -1,6 +1,5 @@
 """Parse the Fed's press-conference transcript PDF into speaker turns (data/derived/<date>/turns.parquet)."""
 import re
-from pathlib import Path
 
 import pandas as pd
 from pypdf import PdfReader
@@ -54,9 +53,9 @@ def parse(pdf):
 
 
 def build(date=config.DATE):
-    pdf = Path("data/raw") / date / f"FOMCpresconf{date.replace('-', '')}.pdf"
+    pdf = config.RAW / date / f"FOMCpresconf{date.replace('-', '')}.pdf"
     df, _ = parse(pdf)
-    out = Path("data/derived") / date
+    out = config.DERIVED / date
     out.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out / "turns.parquet", index=False)
     return df

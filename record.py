@@ -1,7 +1,7 @@
 """Record what the computer is playing (WASAPI loopback) to a WAV plus a per-chunk clock log.
 
     uv run python record.py                              # -> data/raw/<DATE>/audio.wav (Ctrl+C to stop)
-    uv run python record.py --out pause_test.wav --seconds 60   # Gate 1 pause test (pause the player ~30 s)
+    uv run python record.py --out data/derived/recorder_tests/pause_test.wav --seconds 60   # Gate 1 pause test
     uv run python record.py --check data/raw/<DATE>/audio.wav --video-seconds 1723
 
 Loopback delivers no frames while nothing is playing, which would hide gaps. So while recording we also play
@@ -25,11 +25,11 @@ SILENCE_DBFS = -50
 
 
 def record(out, seconds=None):
-    import pyaudiowpatch as pyaudio  # Windows-only; imported here so checks and tests run anywhere
-
     out = Path(out)
     if out.exists():
         raise FileExistsError(f"{out} exists; recordings are write-once")
+    import pyaudiowpatch as pyaudio  # Windows-only; imported here so checks and tests run anywhere
+
     log_path = out.with_suffix(".clock.csv")
     p = pyaudio.PyAudio()
     loop = p.get_default_wasapi_loopback()
@@ -71,15 +71,28 @@ def clock_drift(log_path, rate):
     return (f - f[0]) / rate - (t - t[0]) / 1e9
 
 
-def trimmed_seconds(wav_path, threshold_dbfs=SILENCE_DBFS, window_s=0.1):
-    """Duration between the first and last 100 ms window louder than the threshold."""
+def _loud_windows(wav_path, threshold_dbfs=SILENCE_DBFS, window_s=0.1):
+    """Indices of the 100 ms windows louder than the threshold."""
     with wave.open(str(wav_path)) as w:
         rate, ch = w.getframerate(), w.getnchannels()
         x = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, ch).astype(np.float32) / 32768
     n = int(rate * window_s)
     windows = x[: len(x) // n * n].reshape(-1, n * ch)
-    loud = np.flatnonzero(20 * np.log10(np.sqrt((windows**2).mean(1)) + 1e-12) > threshold_dbfs)
+    return np.flatnonzero(20 * np.log10(np.sqrt((windows**2).mean(1)) + 1e-12) > threshold_dbfs)
+
+
+def trimmed_seconds(wav_path, threshold_dbfs=SILENCE_DBFS, window_s=0.1):
+    """Duration between the first and last 100 ms window louder than the threshold."""
+    loud = _loud_windows(wav_path, threshold_dbfs, window_s)
     return 0.0 if len(loud) == 0 else (loud[-1] - loud[0] + 1) * window_s
+
+
+def peak_dbfs(wav_path):
+    """Loudest sample in dBFS. Speech from a normal playback volume peaks above about -12 dBFS; a capture
+    near -90 means the system or app volume is almost off (loopback on this laptop records after the volume)."""
+    with wave.open(str(wav_path)) as w:
+        x = np.frombuffer(w.readframes(w.getnframes()), np.int16)
+    return float(20 * np.log10(max(-int(x.min()), int(x.max()), 1) / 32768))
 
 
 def check(wav_path, video_seconds=None):
@@ -87,10 +100,14 @@ def check(wav_path, video_seconds=None):
     with wave.open(str(wav_path)) as w:
         rate = w.getframerate()
     drift = clock_drift(wav_path.with_suffix(".clock.csv"), rate)
-    result = {"max_abs_drift_s": float(np.abs(drift).max()), "drift_ok": bool(np.abs(drift).max() <= MAX_DRIFT_S)}
+    loud = _loud_windows(wav_path)
+    result = {"max_abs_drift_s": float(np.abs(drift).max()), "drift_ok": bool(np.abs(drift).max() <= MAX_DRIFT_S),
+              "drift_range_s": round(float(drift.max() - drift.min()), 4),  # a lost chunk stands out against ~0.01 s
+              "peak_dbfs": round(peak_dbfs(wav_path), 1),
+              "longest_pause_s": round(float(np.diff(loud).max() - 1) * 0.1, 1) if len(loud) > 1 else 0.0}
     if video_seconds is not None:
         trimmed = trimmed_seconds(wav_path)
-        result.update(trimmed_s=trimmed, duration_ok=abs(trimmed - video_seconds) <= 2)
+        result.update(trimmed_s=round(float(trimmed), 1), duration_ok=bool(abs(trimmed - video_seconds) <= 2))
     return result
 
 
@@ -106,12 +123,17 @@ def main():
         return
     out = Path(args.out) if args.out else fetch.raw_dir(config.DATE) / "audio.wav"
     wav, log, device = record(out, args.seconds)
-    print(check(wav))
-    if not args.out:
-        for path in (wav, log):
-            fetch.record(config.DATE, path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-                         bytes=path.stat().st_size, source=f"WASAPI loopback of the federalreserve.gov player ({device})",
-                         fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    if not args.out:  # log the raw capture before any check, so a failing check can't leave it unrecorded
+        with wave.open(str(wav)) as w:
+            seconds = round(w.getnframes() / w.getframerate(), 3)
+        rows = sum(1 for _ in open(log)) - 1
+        for path, extra in ((wav, {"seconds": seconds}), (log, {"rows": rows})):
+            with open(path, "rb") as f:
+                sha = hashlib.file_digest(f, "sha256").hexdigest()
+            fetch.record(config.DATE, path.name, sha256=sha, bytes=path.stat().st_size,
+                         source=f"WASAPI loopback of the federalreserve.gov player ({device})",
+                         fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"), **extra)
+    print(check(wav, None if args.out else config.VIDEO_SECONDS))
 
 
 if __name__ == "__main__":

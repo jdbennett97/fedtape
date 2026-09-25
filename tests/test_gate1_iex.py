@@ -5,13 +5,14 @@ uv run pytest tests/test_gate1_iex.py -s   # -s prints the coverage report
 import json
 from datetime import datetime, timezone
 
+import numpy as np
 import pandas as pd
 import pytest
 
 import config
 from instruments import INSTRUMENTS
 
-DERIVED = f"data/derived/{config.DATE}"
+DERIVED = config.DERIVED / config.DATE
 SYMBOLS = [s for s, src in INSTRUMENTS.items() if src == "iex_hist"]
 S = 10**9
 
@@ -22,7 +23,7 @@ def utc_ns(h, m):
 
 def load(kind, sym):
     try:
-        return pd.read_parquet(f"{DERIVED}/{kind}_{sym}_iex.parquet")
+        return pd.read_parquet(DERIVED / f"{kind}_{sym}_iex.parquet")
     except FileNotFoundError:
         pytest.skip(f"{kind}_{sym}_iex.parquet not built yet (uv run python iex.py)")
 
@@ -68,14 +69,24 @@ def test_iex_coverage(sym):
         "median_trade_gap_s": round(gaps_s.median(), 3) if len(gaps_s) else None,
         "p90_trade_gap_s": round(gaps_s.quantile(0.9), 3) if len(gaps_s) else None,
     }
+    # Report only (the gate decision is the user's): share of seconds whose last trade is >5 s old, i.e. Step 5 `stale`.
+    all_t = load("trades", sym).ts_utc_ns.values
+    ends = np.arange(lo // S + 1, hi // S + 1) * S
+    i = np.searchsorted(all_t, ends, side="right") - 1
+    age = np.where(i >= 0, ends - all_t[np.maximum(i, 0)], 10 * S)  # no earlier trade counts as stale
+    report["share_seconds_stale_gt5s"] = round(float((age > 5 * S).mean()), 3)
     print(f"\n{sym} 2:30-3:05 PM coverage: {json.dumps(report)}")
     assert report["median_trade_gap_s"] is not None and report["median_trade_gap_s"] <= 5
 
 
 def test_no_lost_messages_in_window():
     try:
-        stats = json.loads(open(f"{DERIVED}/iex_decode_stats.json").read())
+        stats = json.loads((DERIVED / "iex_decode_stats.json").read_text())
     except FileNotFoundError:
         pytest.skip("iex_decode_stats.json not built yet")
     print(f"\ndecode stats: {stats}")
+    assert stats["window_segments"] > 0  # the stats file describes the same build as the parquet files
+    assert stats["trades"] == sum(len(load("trades", s)) for s in SYMBOLS)
+    assert stats["quotes"] == sum(len(load("quotes", s)) for s in SYMBOLS)
+    # ponytail: .get() because the first build predates the explicit-zero counters; make it stats["seq_gaps"] after a rebuild
     assert stats.get("seq_gaps", 0) == 0, "IEX-TP sequence gaps: messages missing from the capture"

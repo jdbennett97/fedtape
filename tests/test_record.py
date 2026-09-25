@@ -2,6 +2,7 @@
 import wave
 
 import numpy as np
+import pytest
 
 import record
 
@@ -35,6 +36,23 @@ def test_trimmed_seconds_ignores_leading_and_trailing_silence(tmp_path):
     samples = np.concatenate([np.zeros(3 * RATE), tone, np.zeros(4 * RATE)])
     write_wav(tmp_path / "x.wav", samples)
     assert abs(record.trimmed_seconds(tmp_path / "x.wav") - 10) <= 0.1
+
+
+def test_peak_dbfs_and_write_once(tmp_path):
+    write_wav(tmp_path / "p.wav", np.array([0, -32768, 0]))
+    assert record.peak_dbfs(tmp_path / "p.wav") == 0.0
+    write_wav(tmp_path / "q.wav", np.zeros(10))
+    assert record.peak_dbfs(tmp_path / "q.wav") < -90
+    (tmp_path / "r.wav").touch()
+    with pytest.raises(FileExistsError):  # refused before the audio library is even imported
+        record.record(tmp_path / "r.wav")
+
+
+def test_longest_pause(tmp_path):
+    tone = 0.3 * 32767 * np.sin(2 * np.pi * 440 * np.arange(2 * RATE) / RATE)
+    write_wav(tmp_path / "x.wav", np.concatenate([tone, np.zeros(30 * RATE), tone]))
+    write_log(tmp_path / "x.clock.csv", [(i * 10**9, (i + 1) * RATE) for i in range(34)])
+    assert abs(record.check(tmp_path / "x.wav")["longest_pause_s"] - 30) <= 0.2
 
 
 def test_check_reports_both(tmp_path):

@@ -1,12 +1,10 @@
 """Gate 1a: the transcript parser. Runs on the real (public-domain, git-tracked) PDF."""
-from pathlib import Path
-
 import pytest
 
 import config
 import transcript
 
-PDF = Path("data/raw") / config.DATE / f"FOMCpresconf{config.DATE.replace('-', '')}.pdf"
+PDF = config.RAW / config.DATE / f"FOMCpresconf{config.DATE.replace('-', '')}.pdf"
 ALLOWED = {chr(c) for c in range(32, 127)} | {"—"}  # printable ASCII plus the em dash
 # Copied by hand from the PDF (then normalized: ¼ -> 1/4, 3¾ -> 3-3/4, curly -> straight quotes).
 HAND_COPIED = [
@@ -34,8 +32,7 @@ def test_chair_turns(parsed):
 def test_every_block_is_in_a_labeled_turn(parsed):
     df, preamble = parsed
     assert preamble == ["Transcript of Chairman Warsh’s Press Conference", "September 16, 2026"]
-    assert set(df.role) == {"chair", "moderator", "reporter"}
-    assert all(len(s.split()) >= 2 for s in df.speaker)  # "AFP" stayed inside Myriam Lemetayer's turn
+    assert df.role.value_counts().to_dict() == {"chair": 18, "moderator": 18, "reporter": 18}  # a false label adds a turn
 
 
 def test_only_allowed_characters(parsed):

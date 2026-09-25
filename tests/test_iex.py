@@ -2,6 +2,8 @@ import gzip
 import struct
 from datetime import datetime
 
+import pytest
+
 import iex
 from config import ET
 
@@ -59,10 +61,15 @@ def quote(ts, sym, bid, ask):
     return iex.QUOTE.pack(iex.QUOTE_UPDATE, 0, ts, sym.ljust(8).encode(), 200, round(bid * 1e4), round(ask * 1e4), 300)
 
 
-def test_decode_synthetic_capture(tmp_path):
+SHB = block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+IDB = block(1, struct.pack("<HHI", 1, 0, 65535) + struct.pack("<HHB3x", 9, 1, 9) + struct.pack("<HH", 0, 0))  # if_tsresol = ns
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 29, 64 << 20])  # small chunks exercise blocks split across reads
+def test_decode_synthetic_capture(tmp_path, monkeypatch, chunk):
+    monkeypatch.setattr(iex, "CHUNK", chunk)
     t0 = 1_000 * 10**9
-    shb = block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
-    idb = block(1, struct.pack("<HHI", 1, 0, 65535) + struct.pack("<HHB3x", 9, 1, 9) + struct.pack("<HH", 0, 0))  # if_tsresol = ns
+    shb, idb = SHB, IDB
     body = [
         epb(t0 - 60 * 10**9, frame(segment(1, [trade(t0 - 60 * 10**9, "TLT", 1.0, 1)]))),  # long before the window: skipped
         epb(t0, frame(segment(2, [trade(t0 - 1, "TLT", 2.0, 2),  # 1 ns before t0: excluded
@@ -79,11 +86,28 @@ def test_decode_synthetic_capture(tmp_path):
     path.write_bytes(gzip.compress(shb + idb + b"".join(body)))
 
     trades, quotes, stats = iex.decode(path, ["TLT"], t0, t0 + 10**9, margin_ns=10**9)
-    assert trades[["ts_utc_ns", "price", "trade_id", "flags"]].values.tolist() == [[t0 + 5, 86.1234, 3, 0x20], [t0 + 9, 86.2, 5, 0]]
+    assert trades[["ts_utc_ns", "price", "trade_id", "sale_flags"]].values.tolist() == [[t0 + 5, 86.1234, 3, 0x20], [t0 + 9, 86.2, 5, 0]]
     assert list(trades.columns[:5]) == ["ts_utc_ns", "price", "size", "symbol", "source"] and set(trades.source) == {"IEX"}
     assert quotes[["ts_utc_ns", "bid", "ask", "bid_size", "ask_size"]].values.tolist() == [[t0 + 6, 86.12, 86.13, 200, 300]]
     assert (stats["duplicate_segments"], stats["seq_gaps"], stats["seq_gap_messages"]) == (1, 1, 4)
     assert (stats["broken_trades"], stats["non_iex_packets"], stats["packets"]) == (1, 1, 6)
+
+
+def test_break_after_the_window_still_cancels_its_trade(tmp_path):
+    t0, t1 = 1_000 * 10**9, 1_001 * 10**9
+    body = epb(t0, frame(segment(1, [trade(t0 + 5, "TLT", 86.0, 42)]))) + \
+        epb(t1 + 5, frame(segment(2, [trade(t1 + 5, "TLT", 86.0, 42, mtype=iex.TRADE_BREAK)])))
+    path = tmp_path / "b.pcap.gz"
+    path.write_bytes(gzip.compress(SHB + IDB + body))
+    trades, _, stats = iex.decode(path, ["TLT"], t0, t1, margin_ns=10**9)
+    assert trades.empty and stats["broken_trades"] == 1
+
+
+def test_zero_length_block_is_an_error_not_a_hang(tmp_path):
+    path = tmp_path / "z.pcap.gz"
+    path.write_bytes(gzip.compress(SHB + struct.pack("<II", 6, 0)))
+    with pytest.raises(ValueError, match="block length"):
+        list(iex.packets(path))
 
 
 def test_truncated_file_is_an_error(tmp_path):

@@ -7,7 +7,6 @@ import gzip
 import json
 import struct
 from collections import Counter
-from pathlib import Path
 
 import pandas as pd
 
@@ -22,7 +21,7 @@ TRADE = struct.Struct("<BBq8sIqq")  # type, sale-condition flags, timestamp, sym
 QUOTE = struct.Struct("<BBq8sIqqI")  # type, flags, timestamp, symbol, bid size, bid, ask, ask size (42 bytes)
 TRADE_REPORT, TRADE_BREAK, QUOTE_UPDATE = 0x54, 0x42, 0x51
 
-DERIVED = Path("data/derived")
+DERIVED = config.DERIVED
 
 
 def _tick_ns(idb_body):
@@ -51,6 +50,8 @@ def packets(path):
             pos, n = 0, len(buf)
             while pos + 8 <= n:
                 btype, blen = struct.unpack_from("<II", buf, pos)
+                if blen < 12 or blen % 4:  # also rejects a classic-pcap header fast (blen 262146)
+                    raise ValueError(f"bad pcapng block length {blen}")
                 if pos + blen > n:
                     break
                 if btype == 6:  # Enhanced Packet Block
@@ -81,7 +82,8 @@ def decode(path, symbols, t0_ns, t1_ns, margin_ns=10 * NS):
     """Trades, quotes and stats for `symbols` with message timestamps in [t0_ns, t1_ns). Broken trades are removed."""
     want = {s.ljust(8).encode(): s for s in symbols}
     trades, quotes, broken = [], [], set()
-    stats, next_seq = Counter(), None
+    # explicit zeros, so "no gaps" is a recorded 0 rather than a missing key
+    stats, next_seq = Counter(dict.fromkeys(("non_iex_packets", "duplicate_segments", "seq_gaps", "seq_gap_messages"), 0)), None
     for cap_ns, pkt in packets(path):
         stats["packets"] += 1
         if cap_ns < t0_ns - margin_ns:
@@ -115,27 +117,27 @@ def decode(path, symbols, t0_ns, t1_ns, margin_ns=10 * NS):
             mtype = tp[m]
             if mtype in (TRADE_REPORT, TRADE_BREAK):
                 _, flags, ts, sym, size, price, tid = TRADE.unpack_from(tp, m)
-                if sym in want and t0_ns <= ts < t1_ns:
-                    if mtype == TRADE_BREAK:
-                        broken.add(tid)
-                    else:
-                        trades.append((ts, price / 1e4, size, want[sym], flags, tid))
+                if sym in want and mtype == TRADE_BREAK:
+                    broken.add(tid)  # a break can come later than the window; it still cancels its trade
+                elif sym in want and t0_ns <= ts < t1_ns:
+                    trades.append((ts, price / 1e4, size, want[sym], flags, tid))
             elif mtype == QUOTE_UPDATE:
                 _, flags, ts, sym, bid_size, bid, ask, ask_size = QUOTE.unpack_from(tp, m)
                 if sym in want and t0_ns <= ts < t1_ns:
                     quotes.append((ts, want[sym], bid_size, bid / 1e4, ask / 1e4, ask_size, flags))
-    t = pd.DataFrame(trades, columns=["ts_utc_ns", "price", "size", "symbol", "flags", "trade_id"])
-    t = t[~t.trade_id.isin(broken)].assign(source="IEX")
-    q = pd.DataFrame(quotes, columns=["ts_utc_ns", "symbol", "bid_size", "bid", "ask", "ask_size", "flags"]).assign(source="IEX")
-    stats.update(trades=len(t), quotes=len(q), broken_trades=len(broken))
-    order = ["ts_utc_ns", "price", "size", "symbol", "source", "flags", "trade_id"]
+    t_all = pd.DataFrame(trades, columns=["ts_utc_ns", "price", "size", "symbol", "sale_flags", "trade_id"])
+    t = t_all[~t_all.trade_id.isin(broken)].assign(source="IEX")
+    q = pd.DataFrame(quotes, columns=["ts_utc_ns", "symbol", "bid_size", "bid", "ask", "ask_size", "quote_flags"]).assign(source="IEX")
+    # ponytail: breaks later than t1 + margin are never read (decoding stops there); scan to EOF if that matters
+    stats.update(trades=len(t), quotes=len(q), broken_trades=int(t_all.trade_id.isin(broken).sum()))
+    order = ["ts_utc_ns", "price", "size", "symbol", "source", "sale_flags", "trade_id"]
     return (t[order].sort_values("ts_utc_ns", kind="stable").reset_index(drop=True),
             q.sort_values("ts_utc_ns", kind="stable").reset_index(drop=True), dict(stats))
 
 
 def build(date=config.DATE):
     """Decode the day's raw TOPS file once for every IEX instrument and cache per-symbol parquet in data/derived/."""
-    raw = next((Path("data/raw") / date).glob("*_IEXTP1_TOPS1.6.pcap.gz"))
+    raw = next((config.RAW / date).glob("*_IEXTP1_TOPS1.6.pcap.gz"))
     symbols = [s for s, src in INSTRUMENTS.items() if src == "iex_hist"]
     trades, quotes, stats = decode(raw, symbols, *config.WINDOW_NS)
     out = DERIVED / date
@@ -148,7 +150,7 @@ def build(date=config.DATE):
 
 
 def trades(symbol, date=config.DATE):
-    """The iex_hist fetcher: standard columns (ts_utc_ns, price, size, symbol, source) plus flags and trade_id."""
+    """The iex_hist fetcher: standard columns (ts_utc_ns, price, size, symbol, source) plus sale_flags and trade_id."""
     return pd.read_parquet(DERIVED / date / f"trades_{symbol}_iex.parquet")
 
 

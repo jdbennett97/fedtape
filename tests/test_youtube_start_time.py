@@ -54,9 +54,9 @@ def save(result, params):
     path = fetch.raw_dir(DATE) / "youtube_start_test.json"
     if path.exists():
         return
-    body = json.dumps(result, indent=2, sort_keys=True) + "\n"
-    path.write_text(body)
-    fetch.record(DATE, path.name, sha256=hashlib.sha256(body.encode()).hexdigest(), source=params,
+    data = (json.dumps(result, indent=2, sort_keys=True) + "\n").encode()
+    path.write_bytes(data)  # bytes, so Windows can't turn \n into \r\n after we've hashed it
+    fetch.record(DATE, path.name, sha256=hashlib.sha256(data).hexdigest(), source=params,
                  fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
 
@@ -64,7 +64,7 @@ def query(key):
     ids = [*ANCHORS, FED_UPLOAD, FED_LIVE_2025, AP_TRIMMED]
     params = {"endpoint": "youtube/v3/videos", "part": "liveStreamingDetails,contentDetails", "id": ",".join(ids)}
     q = urllib.parse.urlencode({"part": params["part"], "id": params["id"], "key": key})
-    with urllib.request.urlopen(f"https://www.googleapis.com/youtube/v3/videos?{q}") as r:
+    with urllib.request.urlopen(f"https://www.googleapis.com/youtube/v3/videos?{q}", timeout=30) as r:
         items = json.load(r)["items"]
     result = {v["id"]: {"length_s": seconds(v["contentDetails"]["duration"]),
                         "live": v.get("liveStreamingDetails")} for v in items}
@@ -75,7 +75,10 @@ def query(key):
 
 @pytest.fixture(scope="module")
 def videos():
-    key = os.environ.get("YOUTUBE_API_KEY") or pytest.skip("YOUTUBE_API_KEY not set (run with uv run --env-file .env)")
+    key = os.environ.get("YOUTUBE_API_KEY")
+    if not key:  # no key: check the saved API result (Step 4's source of truth) instead of skipping
+        saved = fetch.raw_dir(DATE) / "youtube_start_test.json"
+        return json.loads(saved.read_text()) if saved.exists() else pytest.skip("no YOUTUBE_API_KEY and no saved result")
     result, params = query(key)
     save(result, params)
     return result
@@ -110,3 +113,5 @@ def test_gate0_three_networks_including_fox(videos):
                 and abs(videos[vid]["mismatch_s"]) <= TRIM_LIMIT_S
                 and utc(videos[vid]["live"]["actualStartTime"]) < PRESSER_SCHEDULED}
     assert len(accepted) >= 3 and "FOX" in accepted, accepted
+    assert min(abs(videos[v]["mismatch_s"]) for v in ("2zbuiegKwUg", "LfcsX7VrDu0") if live(videos[v])) <= 1, \
+        "no FOX referee (length matches span)"

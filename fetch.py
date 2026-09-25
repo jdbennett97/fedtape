@@ -3,9 +3,9 @@ import hashlib
 import json
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path
+import config
 
-RAW = Path("data/raw")
+RAW = config.RAW
 HIST_API = "https://iextrading.com/api/1.0/hist?date={ymd}"
 FED_TRANSCRIPT = "https://www.federalreserve.gov/mediacenter/files/FOMCpresconf{ymd}.pdf"
 CHUNK = 1 << 20
@@ -13,7 +13,9 @@ USER_AGENT = "fedtape/0.1 (student research project)"  # federalreserve.gov retu
 
 
 def urlopen(url, headers=None):
-    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})}))
+    # timeout: a stalled server raises instead of hanging; re-running resumes the .part file
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})}),
+                                  timeout=60)
 
 
 def raw_dir(date):
