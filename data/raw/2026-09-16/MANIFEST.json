@@ -1,0 +1,17 @@
+{
+  "20260916_IEXTP1_TOPS1.6.pcap.gz": {
+    "bytes": 13417933077,
+    "fetched_utc": "2026-09-25T02:39:00+00:00",
+    "sha256": "feb708b459d1a3c390cb8c5550e66bd1bad33704e43c7ea0997b5448ec6e75d7",
+    "source": "https://www.googleapis.com/download/storage/v1/b/iex/o/data%2Ffeeds%2F20260916%2F20260916_IEXTP1_TOPS1.6.pcap.gz?generation=1789636683917168&alt=media"
+  },
+  "youtube_start_test.json": {
+    "fetched_utc": "2026-09-25T02:29:11+00:00",
+    "sha256": "d43907878560446ff6a07f2ff95e5cc587af149d92ff2cf1e090b3b8087490b0",
+    "source": {
+      "endpoint": "youtube/v3/videos",
+      "id": "r6tix5NqUK4,Nkmrr7P5gW4,2zbuiegKwUg,LfcsX7VrDu0,hz1_cR1A4kM,ELU3u2Ny7r0,u0V3gnOjOi0,3Jxbm_nT878",
+      "part": "liveStreamingDetails,contentDetails"
+    }
+  }
+}
