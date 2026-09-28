@@ -7,6 +7,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# recordings anywhere (test recordings go in data/derived/recorder_tests/)
+*.wav
+*.clock.csv
+
 # data: raw and derived stay local (licensing + size); only manifests and the public-domain transcript are tracked
 data/raw/**
 !data/raw/*/

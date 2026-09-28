@@ -1,0 +1,39 @@
+{
+  "20260916_IEXTP1_TOPS1.6.pcap.gz": {
+    "bytes": 13417933077,
+    "fetched_utc": "2026-09-25T02:39:00+00:00",
+    "sha256": "feb708b459d1a3c390cb8c5550e66bd1bad33704e43c7ea0997b5448ec6e75d7",
+    "source": "https://www.googleapis.com/download/storage/v1/b/iex/o/data%2Ffeeds%2F20260916%2F20260916_IEXTP1_TOPS1.6.pcap.gz?generation=1789636683917168&alt=media"
+  },
+  "FOMCpresconf20260916.pdf": {
+    "bytes": 200169,
+    "fetched_utc": "2026-09-25T03:14:46+00:00",
+    "sha256": "aa308d25613c429101f2b2ac540d5d3b38a1448cf30ebf61b6f15acd74ae927c",
+    "source": "https://www.federalreserve.gov/mediacenter/files/FOMCpresconf20260916.pdf"
+  },
+  "audio.clock.csv": {
+    "bytes": 2450110,
+    "fetched_utc": "2026-09-25T18:44:36+00:00",
+    "rows": 82031,
+    "sha256": "cd14830c5e52f8439ad2bae2c64aa6e5249e6815f1d5ab5f96d5e8f2995b3fdf",
+    "source": "WASAPI loopback of the federalreserve.gov player (Headphones (Realtek(R) Audio) [Loopback])"
+  },
+  "audio.wav": {
+    "bytes": 335999020,
+    "fetched_utc": "2026-09-25T18:44:36+00:00",
+    "seconds": 1749.995,
+    "sha256": "18cdcbc9242c4a3f0d528d8be05e262f388fffd7f888005c47ec48c9dca1f904",
+    "source": "WASAPI loopback of the federalreserve.gov player (Headphones (Realtek(R) Audio) [Loopback])"
+  },
+  "youtube_start_test.json": {
+    "bytes": 1820,
+    "fetched_utc": "2026-09-25T02:29:11+00:00",
+    "note": "hash of the file as written (CRLF line endings from Path.write_text on Windows); the LF text hashes to d43907878560446ff6a07f2ff95e5cc587af149d92ff2cf1e090b3b8087490b0, the value first recorded",
+    "sha256": "d86a05f3fafd38c046c0373b3f140213f304167406612e1885e4a3439dd9a4fe",
+    "source": {
+      "endpoint": "youtube/v3/videos",
+      "id": "r6tix5NqUK4,Nkmrr7P5gW4,2zbuiegKwUg,LfcsX7VrDu0,hz1_cR1A4kM,ELU3u2Ny7r0,u0V3gnOjOi0,3Jxbm_nT878",
+      "part": "liveStreamingDetails,contentDetails"
+    }
+  }
+}

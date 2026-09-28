@@ -8,7 +8,7 @@ dependencies = [
     "pypdf",
     "pandas",
     "pyarrow",
-    "pyaudiowpatch",
+    "pyaudiowpatch; sys_platform == 'win32'",  # Windows-only wheels; record.py imports it lazily
     "nicegui",
     "plotly",
     "tzdata",
