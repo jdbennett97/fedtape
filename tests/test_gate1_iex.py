@@ -93,5 +93,5 @@ def test_no_lost_messages_in_window():
     assert stats["trades"] == sum(len(load("trades", s)) for s in SYMBOLS)
     assert stats["quotes"] == sum(len(load("quotes", s)) for s in SYMBOLS)
     assert stats["seq_gaps"] == 0, "IEX-TP sequence gaps: messages missing from the capture"  # KeyError = old build
-    assert stats["duplicate_segments"] == 0
+    assert stats["duplicate_segments"] == stats["overlapping_segments"] == stats["malformed_segments"] == 0
     assert stats["read_until_utc_ns"] == config.WINDOW_NS[1] + 10 * S  # trade breaks after this are not applied
