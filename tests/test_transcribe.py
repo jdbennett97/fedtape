@@ -11,6 +11,9 @@ import record
 import transcribe
 
 OUT = config.DERIVED / config.DATE
+# Gate 2 spot check accepted below the bar (user, 2026-09-28): the 4 misses are correct words cut badly (see the plan).
+# Tied to this transcript, so a re-transcription has to pass on its own.
+ACCEPTED_SPOT_CHECK = {"words_sha256": "283d6623f18c6c61ccebf2f50ef31126d0072bf33a97a78765692d8a8d95a9b0", "passed": 16}
 
 
 def test_words_frame_flattens_segments_and_strips_spaces():
@@ -87,4 +90,6 @@ def test_gate2_spot_check():
     words = load_words()
     for i, r in state["results"].items():
         assert (words.word[int(i)], words.start[int(i)]) == (r["word"], r["start"])
-    assert len(state["results"]) == transcribe.SPOT_N and sum(r["pass"] for r in state["results"].values()) >= 18
+    passed = sum(r["pass"] for r in state["results"].values())
+    assert len(state["results"]) == transcribe.SPOT_N
+    assert passed >= 18 or {"words_sha256": state["words_sha256"], "passed": passed} == ACCEPTED_SPOT_CHECK
