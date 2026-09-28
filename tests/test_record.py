@@ -18,7 +18,21 @@ def write_wav(path, samples):
 
 
 def write_log(path, rows):
-    path.write_text("time_ns,cumulative_frames\n" + "".join(f"{t},{f}\n" for t, f in rows))
+    if len(rows[0]) == 3:
+        path.write_text("time_ns,cumulative_frames,mono_ns\n" + "".join(f"{t},{f},{m}\n" for t, f, m in rows))
+    else:
+        path.write_text("time_ns,cumulative_frames\n" + "".join(f"{t},{f}\n" for t, f in rows))
+
+
+def test_monotonic_column_ignores_a_wall_clock_resync_but_catches_a_stall(tmp_path):
+    rows = [(10**18 + i * 10**9 + (2 * 10**9 if i >= 30 else 0), (i + 1) * RATE, 5 * 10**12 + i * 10**9) for i in range(60)]
+    write_log(tmp_path / "a.clock.csv", rows)  # wall clock jumps +2 s at row 30 (a resync); monotonic doesn't
+    assert np.abs(record.clock_drift(tmp_path / "a.clock.csv", RATE)).max() < 1e-9
+    assert abs(record.wall_clock_step(tmp_path / "a.clock.csv") - 2) < 1e-9
+
+    stalled = [(t, f, m + (5 * 10**9 if i >= 30 else 0)) for i, (t, f, m) in enumerate(rows)]  # 5 s with no frames
+    write_log(tmp_path / "b.clock.csv", stalled)
+    assert np.abs(record.clock_drift(tmp_path / "b.clock.csv", RATE)).max() > record.MAX_DRIFT_S
 
 
 def test_clock_drift_passes_for_steady_frames_and_catches_a_gap(tmp_path):

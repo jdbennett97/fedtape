@@ -47,14 +47,15 @@ def record(out, seconds=None):
         wav.setnchannels(channels)
         wav.setsampwidth(2)
         wav.setframerate(rate)
-        log.write("time_ns,cumulative_frames\n")
+        # time_ns: wall clock (for anchoring live recordings); mono_ns: can't jump on a clock resync (for drift)
+        log.write("time_ns,cumulative_frames,mono_ns\n")
         try:
             while seconds is None or time.monotonic() - start < seconds:
                 data = mic.read(CHUNK_FRAMES, exception_on_overflow=False)
-                t = time.time_ns()
+                t, mono = time.time_ns(), time.perf_counter_ns()
                 wav.writeframes(data)
                 frames += len(data) // (2 * channels)
-                log.write(f"{t},{frames}\n")
+                log.write(f"{t},{frames},{mono}\n")
         except KeyboardInterrupt:
             pass
     for s in (mic, keepalive):
@@ -64,11 +65,25 @@ def record(out, seconds=None):
     return out, log_path, loop["name"]
 
 
+def _clock_log(log_path):
+    return np.loadtxt(log_path, delimiter=",", skiprows=1, dtype=np.int64, ndmin=2)
+
+
 def clock_drift(log_path, rate):
-    """Per chunk: audio seconds recorded minus wall-clock seconds elapsed, both since the first chunk."""
-    log = np.loadtxt(log_path, delimiter=",", skiprows=1, dtype=np.int64, ndmin=2)
-    t, f = log[:, 0], log[:, 1]
+    """Per chunk: audio seconds recorded minus seconds elapsed, both since the first chunk. Elapsed time comes
+    from the monotonic column when the log has one; older two-column logs (e.g. the Sep 16 capture) use wall time."""
+    log = _clock_log(log_path)
+    f, t = log[:, 1], log[:, 2] if log.shape[1] > 2 else log[:, 0]
     return (f - f[0]) / rate - (t - t[0]) / 1e9
+
+
+def wall_clock_step(log_path):
+    """Largest divergence between wall-clock and monotonic elapsed time (s): a resync or clock jump mid-recording."""
+    log = _clock_log(log_path)
+    if log.shape[1] < 3:
+        return None
+    wall, mono = log[:, 0] - log[0, 0], log[:, 2] - log[0, 2]
+    return float(np.abs(wall - mono).max() / 1e9)
 
 
 def _loud_windows(wav_path, threshold_dbfs=SILENCE_DBFS, window_s=0.1):
@@ -103,6 +118,7 @@ def check(wav_path, video_seconds=None):
     loud = _loud_windows(wav_path)
     result = {"max_abs_drift_s": float(np.abs(drift).max()), "drift_ok": bool(np.abs(drift).max() <= MAX_DRIFT_S),
               "drift_range_s": round(float(drift.max() - drift.min()), 4),  # a lost chunk stands out against ~0.01 s
+              "wall_clock_step_s": wall_clock_step(wav_path.with_suffix(".clock.csv")),
               "peak_dbfs": round(peak_dbfs(wav_path), 1),
               "longest_pause_s": round(float(np.diff(loud).max() - 1) * 0.1, 1) if len(loud) > 1 else 0.0}
     if video_seconds is not None:
