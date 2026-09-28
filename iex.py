@@ -170,8 +170,7 @@ def build(date=config.DATE):
         raise FileNotFoundError(f"no IEX TOPS 1.6 file in {config.RAW / date} (run: python fetch.py iex {date})")
     symbols = [s for s, src in INSTRUMENTS.items() if src == "iex_hist"]
     trades, quotes, stats = decode(raw, symbols, *config.WINDOW_NS)
-    out = DERIVED / date
-    out.mkdir(parents=True, exist_ok=True)
+    out = config.derived_dir(date)
     for s in symbols:
         trades[trades.symbol == s].to_parquet(out / f"trades_{s}_iex.parquet", index=False)
         quotes[quotes.symbol == s].to_parquet(out / f"quotes_{s}_iex.parquet", index=False)

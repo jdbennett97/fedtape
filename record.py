@@ -75,21 +75,29 @@ def record(out, seconds=None):
         p.terminate()
 
 
-def play(wav_path, t0, t1, pad_s=0.0):
-    """Play seconds [t0 - pad, t1 + pad] of a WAV on the default output device (spot checks in Gates 2-3)."""
+def play(wav_path, t0, t1, pad_s=0.0, lead_s=0.25):
+    """Play seconds [t0 - pad, t1 + pad] of a 16-bit WAV on the default output device (spot checks in Gates 2-3).
+    `lead_s` of silence is played first and last, so output-device start-up can't swallow a short word's onset."""
     import pyaudiowpatch as pyaudio
 
+    if t1 <= t0:  # a zero-length word would play nothing
+        t0, t1 = t0 - 0.1, t1 + 0.1
     with wave.open(str(wav_path)) as w:
+        if w.getsampwidth() != 2:
+            raise ValueError(f"{wav_path}: play() handles 16-bit WAVs only")
         rate, ch = w.getframerate(), w.getnchannels()
         start = max(0, int((t0 - pad_s) * rate))
         w.setpos(min(start, w.getnframes()))
         data = w.readframes(max(0, int((t1 + pad_s) * rate) - start))
+    silence = bytes(2 * ch * int(lead_s * rate))
     p = pyaudio.PyAudio()
     try:
         s = p.open(format=pyaudio.paInt16, channels=ch, rate=rate, output=True)
-        s.write(data)
-        s.stop_stream()
-        s.close()
+        try:
+            s.write(silence + data + silence)
+        finally:
+            s.stop_stream()
+            s.close()
     finally:
         p.terminate()
 

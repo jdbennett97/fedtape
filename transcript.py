@@ -61,8 +61,7 @@ def parse_text(text):
 def build(date=config.DATE):
     pdf = config.RAW / date / f"FOMCpresconf{date.replace('-', '')}.pdf"
     df, _ = parse(pdf)
-    out = config.DERIVED / date
-    out.mkdir(parents=True, exist_ok=True)
+    out = config.derived_dir(date)
     df.to_parquet(out / "turns.parquet", index=False)
     return df
 

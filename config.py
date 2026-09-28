@@ -13,6 +13,13 @@ PRESSER_ET = datetime(2026, 9, 16, 14, 30, tzinfo=ET)  # scheduled start of the 
 CHAIR, MODERATOR = "CHAIRMAN WARSH", "MICHELLE SMITH"  # speaker labels as printed in the transcript
 
 
+def derived_dir(date):
+    """data/derived/<date>/, created if needed (the derived-side twin of fetch.raw_dir)."""
+    d = DERIVED / date
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def ns(dt):
     """Whole-second aware datetime -> int ns since the epoch (UTC)."""
     return int(dt.timestamp()) * 10**9
