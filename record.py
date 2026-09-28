@@ -75,6 +75,25 @@ def record(out, seconds=None):
         p.terminate()
 
 
+def play(wav_path, t0, t1, pad_s=0.0):
+    """Play seconds [t0 - pad, t1 + pad] of a WAV on the default output device (spot checks in Gates 2-3)."""
+    import pyaudiowpatch as pyaudio
+
+    with wave.open(str(wav_path)) as w:
+        rate, ch = w.getframerate(), w.getnchannels()
+        start = max(0, int((t0 - pad_s) * rate))
+        w.setpos(min(start, w.getnframes()))
+        data = w.readframes(max(0, int((t1 + pad_s) * rate) - start))
+    p = pyaudio.PyAudio()
+    try:
+        s = p.open(format=pyaudio.paInt16, channels=ch, rate=rate, output=True)
+        s.write(data)
+        s.stop_stream()
+        s.close()
+    finally:
+        p.terminate()
+
+
 def _clock_log(log_path):
     return np.loadtxt(log_path, delimiter=",", skiprows=1, dtype=np.int64, ndmin=2)
 
