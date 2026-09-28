@@ -18,7 +18,8 @@ S = 10**9
 
 
 def utc_ns(h, m):
-    return int(datetime(2026, 9, 16, h, m, tzinfo=timezone.utc).timestamp()) * S
+    """A hand-typed UTC time on the event date: only for checking config's New York -> UTC conversion."""
+    return int(datetime.fromisoformat(config.DATE).replace(hour=h, minute=m, tzinfo=timezone.utc).timestamp()) * S
 
 
 def load(kind, sym):
@@ -31,6 +32,7 @@ def load(kind, sym):
 def test_window_is_built_from_new_york_time():
     assert config.WINDOW_NS == (utc_ns(17, 45), utc_ns(20, 0))  # 1:45 and 4:00 PM EDT
     assert config.ns(config.STATEMENT_ET) == utc_ns(18, 0)
+    assert config.ns(config.PRESSER_ET) == utc_ns(18, 30)
 
 
 @pytest.mark.parametrize("sym", SYMBOLS)
@@ -48,15 +50,17 @@ def test_timestamps(sym):
 def test_clock_sanity_statement_burst(sym):
     ts = pd.concat([load("trades", sym).ts_utc_ns, load("quotes", sym).ts_utc_ns])
     per_min = (ts // (60 * S)).value_counts()
-    before = per_min.reindex(range(utc_ns(17, 45) // (60 * S), utc_ns(18, 0) // (60 * S)), fill_value=0)
-    at = per_min.get(utc_ns(18, 0) // (60 * S), 0)
+    statement_min = config.ns(config.STATEMENT_ET) // (60 * S)
+    before = per_min.reindex(range(config.WINDOW_NS[0] // (60 * S), statement_min), fill_value=0)
+    at = per_min.get(statement_min, 0)
     print(f"\n{sym}: {at} events in the 2:00 PM minute vs median {before.median():.0f}/min for 1:45-1:59")
     assert at >= 3 * before.median(), (at, before.median())
 
 
 @pytest.mark.parametrize("sym", SYMBOLS)
 def test_iex_coverage(sym):
-    lo, hi = utc_ns(18, 30), utc_ns(19, 5)
+    lo = config.ns(config.PRESSER_ET)  # 2:30-3:05 PM ET
+    hi = lo + 35 * 60 * S
     t = load("trades", sym).ts_utc_ns
     q = load("quotes", sym).ts_utc_ns
     t, q = t[(t >= lo) & (t < hi)], q[(q >= lo) & (q < hi)]
@@ -88,5 +92,6 @@ def test_no_lost_messages_in_window():
     assert stats["window_segments"] > 0  # the stats file describes the same build as the parquet files
     assert stats["trades"] == sum(len(load("trades", s)) for s in SYMBOLS)
     assert stats["quotes"] == sum(len(load("quotes", s)) for s in SYMBOLS)
-    # ponytail: .get() because the first build predates the explicit-zero counters; make it stats["seq_gaps"] after a rebuild
-    assert stats.get("seq_gaps", 0) == 0, "IEX-TP sequence gaps: messages missing from the capture"
+    assert stats["seq_gaps"] == 0, "IEX-TP sequence gaps: messages missing from the capture"  # KeyError = old build
+    assert stats["duplicate_segments"] == 0
+    assert stats["read_until_utc_ns"] == config.WINDOW_NS[1] + 10 * S  # trade breaks after this are not applied

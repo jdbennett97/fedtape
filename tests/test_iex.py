@@ -103,6 +103,37 @@ def test_break_after_the_window_still_cancels_its_trade(tmp_path):
     assert trades.empty and stats["broken_trades"] == 1
 
 
+def test_overlapping_segment_keeps_its_new_messages(tmp_path):
+    t0 = 1_000 * 10**9
+    first = [trade(t0 + i, "TLT", 86.0, 100 + i) for i in range(3)]  # seq 1-3
+    again = [trade(t0 + i, "TLT", 86.0, 100 + i) for i in range(1, 6)]  # seq 2-6: 2-3 repeat, 4-6 are new
+    path = tmp_path / "o.pcap.gz"
+    path.write_bytes(gzip.compress(SHB + IDB + epb(t0, frame(segment(1, first))) + epb(t0 + 1, frame(segment(2, again)))))
+    trades, _, stats = iex.decode(path, ["TLT"], t0, t0 + 10**9, margin_ns=10**9)
+    assert trades.trade_id.tolist() == [100, 101, 102, 103, 104, 105]
+    assert (stats["overlapping_segments"], stats["duplicate_segments"], stats["seq_gaps"]) == (1, 0, 0)
+
+
+def test_truncated_message_is_counted_not_a_crash(tmp_path):
+    t0 = 1_000 * 10**9
+    seg = segment(1, [trade(t0 + 1, "TLT", 86.0, 1), trade(t0 + 2, "TLT", 86.5, 2)])
+    path = tmp_path / "m.pcap.gz"
+    path.write_bytes(gzip.compress(SHB + IDB + epb(t0, frame(seg[:-10]))))  # captured short: 2nd message cut off
+    trades, _, stats = iex.decode(path, ["TLT"], t0, t0 + 10**9, margin_ns=10**9)
+    assert trades.trade_id.tolist() == [1] and stats["malformed_segments"] == 1
+    assert iex.udp_payload(b"\0" * 12 + b"\x08\x00" + b"\x45\0\0") is None  # runt frame
+
+
+def test_each_interface_uses_its_own_timestamp_resolution(tmp_path):
+    idb_us = block(1, struct.pack("<HHI", 1, 0, 65535) + struct.pack("<HH", 0, 0))  # no if_tsresol: microseconds
+    ns = 5_000_000_000
+    body = block(6, struct.pack("<IIIII", 0, ns >> 32, ns & 0xFFFFFFFF, 4, 4) + b"abcd") + \
+        block(6, struct.pack("<IIIII", 1, 0, 5_000_000, 4, 4) + b"efgh")
+    path = tmp_path / "i.pcap.gz"
+    path.write_bytes(gzip.compress(SHB + IDB + idb_us + body))  # interface 0 in ns, interface 1 in µs
+    assert [ts for ts, _ in iex.packets(path)] == [5 * 10**9, 5 * 10**9]
+
+
 def test_zero_length_block_is_an_error_not_a_hang(tmp_path):
     path = tmp_path / "z.pcap.gz"
     path.write_bytes(gzip.compress(SHB + struct.pack("<II", 6, 0)))

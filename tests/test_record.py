@@ -69,6 +69,14 @@ def test_longest_pause(tmp_path):
     assert abs(record.check(tmp_path / "x.wav")["longest_pause_s"] - 30) <= 0.2
 
 
+def test_levels_are_the_same_at_any_block_size(tmp_path):
+    rng = np.random.default_rng(0)
+    write_wav(tmp_path / "x.wav", rng.integers(-20000, 20000, 3 * RATE + 1234))  # ends in a partial window
+    db_one, peak_one = record.levels(tmp_path / "x.wav", block_windows=10**6)
+    db_many, peak_many = record.levels(tmp_path / "x.wav", block_windows=7)
+    assert len(db_one) == 30 and np.array_equal(db_one, db_many) and peak_one == peak_many
+
+
 def test_check_reports_both(tmp_path):
     write_wav(tmp_path / "x.wav", np.full(5 * RATE, 3000))
     write_log(tmp_path / "x.clock.csv", [(i * 10**9, (i + 1) * RATE) for i in range(5)])

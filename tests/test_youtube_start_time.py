@@ -12,10 +12,11 @@ from datetime import datetime, timezone
 
 import pytest
 
+import config
 import fetch
 
-DATE = "2026-09-16"
-PRESSER_SCHEDULED = datetime(2026, 9, 16, 18, 30, tzinfo=timezone.utc)  # 2:30 PM EDT
+DATE = config.DATE
+PRESSER_SCHEDULED = config.PRESSER_ET  # built from New York time, never typed in as UTC
 # id: (network, actualStartTime, actualEndTime, length_s), read from the watch pages on 2026-09-24 (plan Step 4)
 ANCHORS = {
     "r6tix5NqUK4": ("C-SPAN", "2026-09-16T18:28:21Z", "2026-09-16T19:00:42Z", 1955),

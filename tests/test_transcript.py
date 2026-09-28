@@ -57,6 +57,16 @@ def test_word_count_matches_pdf(parsed):
     assert ours == pdf_words, (ours, pdf_words)  # exact today; the plan's gate allows ±1%
 
 
+def test_label_alone_on_its_line_and_accented_names():
+    df, preamble = transcript.parse_text(
+        "Title line\nMICHELLE SMITH.\nAndrés, go ahead.\nANDRÉS PÉREZ.  Thanks.  One question\nfrom AFP.\n"
+        "CHAIRMAN WARSH.  Good day.\n")
+    assert preamble == ["Title line"]
+    assert df[["speaker", "text"]].values.tolist() == [
+        ["MICHELLE SMITH", "Andrés, go ahead."], ["ANDRÉS PÉREZ", "Thanks. One question from AFP."],
+        ["CHAIRMAN WARSH", "Good day."]]
+
+
 def test_normalize_chars():
     assert transcript.normalize_chars("by a ¼ point to 3¾ to 4, “print”, Fed’s") == \
         'by a 1/4 point to 3-3/4 to 4, "print", Fed\'s'

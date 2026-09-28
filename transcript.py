@@ -7,9 +7,11 @@ from pypdf import PdfReader
 import config
 
 HEADER = re.compile(r"^.*Press Conference FINAL\s*$|^\s*Page \d+ of \d+\s*$")
-# A speaker label is two or more all-caps words and a period at the start of a line ("MICHELLE SMITH.").
-# One-word caps like "AFP." are wrapped text, not speakers.
-LABEL = re.compile(r"^([A-Z][A-Z'\-]+(?: [A-Z][A-Z'\-]+)+)\.\s+(.*)$")
+# A speaker label is two or more all-caps words and a period at the start of a line ("MICHELLE SMITH."), with the
+# turn's text after it or starting on the next line. Capitals include Latin-1 ones ("JOSÉ"). One-word caps like
+# "AFP." are wrapped text, not speakers.
+CAP = "A-ZÀ-ÖØ-Þ"
+LABEL = re.compile(rf"^([{CAP}][{CAP}'\-]+(?: [{CAP}][{CAP}'\-]+)+)\.(?:\s+(.*))?$")
 FRACTIONS = {"¼": "1/4", "½": "1/2", "¾": "3/4"}
 QUOTES = {"‘": "'", "’": "'", "“": '"', "”": '"'}
 
@@ -36,12 +38,16 @@ def join_lines(lines):
 
 def parse(pdf):
     """-> (turns DataFrame, preamble lines). Page headers/footers are dropped, even mid-sentence."""
-    lines = [l for l in pdf_text(pdf).splitlines() if l.strip() and not HEADER.match(l)]
+    return parse_text(pdf_text(pdf))
+
+
+def parse_text(text):
+    lines = [l for l in text.splitlines() if l.strip() and not HEADER.match(l)]
     turns, preamble = [], []
     for line in lines:
         m = LABEL.match(line.strip())
         if m:
-            turns.append((m.group(1), [m.group(2)]))
+            turns.append((m.group(1), [m.group(2) or ""]))
         elif turns:
             turns[-1][1].append(line)
         else:

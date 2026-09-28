@@ -1,8 +1,12 @@
 """Raw-data fetchers. Every raw file is write-once and logged in data/raw/<date>/MANIFEST.json."""
 import hashlib
 import json
+import os
+import time
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
+
 import config
 
 RAW = config.RAW
@@ -24,15 +28,39 @@ def raw_dir(date):
     return d
 
 
+@contextmanager
+def _locked(path, timeout_s=10):
+    """Exclusive lock via a lock file, so two processes can't both rewrite MANIFEST.json and drop an entry."""
+    lock, deadline = path.with_name(path.name + ".lock"), time.monotonic() + timeout_s
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{lock} is held; delete it if no fetch/record is running") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        os.close(fd)
+        os.remove(lock)
+
+
 def record(date, name, **meta):
+    """Add or replace one MANIFEST entry. Written to a temp file then renamed, so a crash can't truncate it."""
     path = raw_dir(date) / "MANIFEST.json"
-    manifest = json.loads(path.read_text()) if path.exists() else {}
-    manifest[name] = meta
-    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    with _locked(path):
+        manifest = json.loads(path.read_text()) if path.exists() else {}
+        manifest[name] = meta
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
 
 
-def download(url, dest, expected_size=None):
-    """Stream url to dest and return (sha256, bytes). Writes to <dest>.part and resumes it if present."""
+def download(url, dest, expected_size=None, magic=None):
+    """Stream url to dest and return (sha256, bytes). Writes to <dest>.part and resumes it if present.
+    `magic`: required first bytes (e.g. b"%PDF-"), so an HTML error page is never saved as data."""
     if dest.exists():
         raise FileExistsError(f"{dest} exists; raw files are write-once")
     part = dest.with_name(dest.name + ".part")
@@ -42,16 +70,23 @@ def download(url, dest, expected_size=None):
         with open(part, "rb") as f:
             while b := f.read(CHUNK):
                 h.update(b)
-    with urlopen(url, {"Range": f"bytes={have}-"} if have else {}) as r, open(part, "ab") as f:
-        if have and getattr(r, "status", None) != 206:
-            raise IOError(f"server ignored the resume request; delete {part} and retry")
-        n = have
-        while b := r.read(CHUNK):
-            f.write(b)
-            h.update(b)
-            n += len(b)
+    n = have
+    if expected_size is None or have < expected_size:  # a .part that is already complete needs no request
+        with urlopen(url, {"Range": f"bytes={have}-"} if have else {}) as r, open(part, "ab") as f:
+            if have and getattr(r, "status", None) != 206:
+                raise IOError(f"server ignored the resume request; delete {part} and retry")
+            while b := r.read(CHUNK):
+                f.write(b)
+                h.update(b)
+                n += len(b)
     if expected_size is not None and n != expected_size:
         raise IOError(f"got {n} bytes, expected {expected_size}; re-run to resume {part}")
+    if magic is not None:
+        with open(part, "rb") as f:
+            head = f.read(len(magic))
+        if head != magic:
+            part.unlink()  # not the file we asked for (e.g. a CDN challenge page); resuming it would be wrong
+            raise IOError(f"{url} did not return the expected file (starts with {head!r}, wanted {magic!r})")
     part.rename(dest)
     return h.hexdigest(), n
 
@@ -61,9 +96,11 @@ def fetch_iex_hist(date, feed="TOPS", version="1.6"):
     ymd = date.replace("-", "")
     with urlopen(HIST_API.format(ymd=ymd)) as r:
         listing = json.load(r)
-    entry = next(e for e in listing if e["feed"] == feed and e["version"] == version)
+    entry = next((e for e in listing if e["feed"] == feed and e["version"] == version), None)
+    if entry is None:
+        raise ValueError(f"IEX lists no {feed} {version} file for {date}")
     dest = raw_dir(date) / f"{ymd}_IEXTP1_{feed}{version}.pcap.gz"
-    sha, size = download(entry["link"], dest, int(entry["size"]))
+    sha, size = download(entry["link"], dest, int(entry["size"]), magic=b"\x1f\x8b")  # gzip
     record(date, dest.name, sha256=sha, bytes=size, source=entry["link"],
            fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return dest
@@ -74,7 +111,7 @@ def fetch_transcript(date):
     ymd = date.replace("-", "")
     url = FED_TRANSCRIPT.format(ymd=ymd)
     dest = raw_dir(date) / f"FOMCpresconf{ymd}.pdf"
-    sha, size = download(url, dest)
+    sha, size = download(url, dest, magic=b"%PDF-")
     record(date, dest.name, sha256=sha, bytes=size, source=url,
            fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return dest
