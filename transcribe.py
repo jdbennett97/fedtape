@@ -22,7 +22,6 @@ MODEL_REVISION = "a29b04bd15381511a9af671baec01072039215e3"  # pinned: a new Hub
 PROMPT = ("FOMC press conference. Chairman Warsh, Michelle Smith. The Committee, the federal funds rate, "
           "basis points, the SEP, the dot plot, the balance sheet, r-star, PCE inflation, the dual mandate.")
 SPOT_N, SPOT_PASS, SPOT_SEED = 20, 18, 2026  # Gate 2: at least SPOT_PASS of SPOT_N words recognizable
-ANSWERS = {"y": "y", "yes": "y", "n": "n", "no": "n", "s": "s", "r": "r", "replay": "r"}
 
 
 def words_frame(segments):
@@ -107,36 +106,24 @@ def spot_sample(words, n=SPOT_N, seed=SPOT_SEED, exclude=()):
 def spotcheck(date=config.DATE):
     """Gate 2: play each sampled word; y = recognizable, n = not, s = not the chair speaking (redraw). Saved as you go.
     Results belong to one transcript and one seed: if either changes, the old answers are set aside and it starts over."""
-    from record import play
+    import spot
 
     out = config.derived_dir(date)
     words = pd.read_parquet(out / "words.parquet")
-    words_sha = fetch.sha256(out / "words.parquet")
     wav = config.RAW / date / "audio.wav"
     path = out / "spotcheck.json"
-    state = json.loads(path.read_text()) if path.exists() else None
-    if state is not None and (state.get("words_sha256"), state.get("seed")) != (words_sha, SPOT_SEED):
-        stale = path.with_name(f"spotcheck.stale.{str(state.get('words_sha256'))[:12]}.json")  # one per old transcript
-        path.replace(stale)
-        print(f"words.parquet or the seed changed since the last spot check: starting over (old answers in {stale.name})")
-        state = None
-    state = state or {"seed": SPOT_SEED, "words_sha256": words_sha, "results": {}, "redrawn": []}
+    state = spot.load(path, words_sha256=fetch.sha256(out / "words.parquet"), seed=SPOT_SEED)
+    state.setdefault("redrawn", [])
     while todo := [i for i in spot_sample(words, exclude=state["redrawn"]) if str(i) not in state["results"]]:
         i = todo[0]
         w = words.iloc[i]
-        while True:
-            play(wav, w.start, w.end)
-            ans = ANSWERS.get(input(f"word {i}: {w.word!r} at {w.start:.2f}-{w.end:.2f}s  "
-                                    "[y]es / [n]o / [s] not the chair / [r]eplay: ").strip().lower())
-            if ans in ("y", "n", "s"):
-                break
-            if ans != "r":
-                print("  type y, n, s or r")
+        ans = spot.ask(wav, w.start, w.end, f"word {i}: {w.word!r} at {w.start:.2f}-{w.end:.2f}s  "
+                                            "[y]es / [n]o / [s] not the chair / [r]eplay: ", "yns")
         if ans == "s":
             state["redrawn"].append(i)
         else:
             state["results"][str(i)] = {"word": w.word, "start": float(w.start), "end": float(w.end), "pass": ans == "y"}
-        fetch.write_atomic(path, json.dumps(state, indent=2) + "\n")
+        spot.save(path, state)
     passed = sum(r["pass"] for r in state["results"].values())
     print(f"{passed}/{len(state['results'])} recognizable (gate: at least {SPOT_PASS}/{SPOT_N}); "
           f"redrawn {len(state['redrawn'])}")
