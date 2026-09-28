@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 import config
+import fetch
 import record
 import transcribe
 
@@ -37,11 +38,17 @@ def test_progress_prints_once_per_mark_even_after_a_long_segment(capsys):
     assert len(capsys.readouterr().err.strip().splitlines()) == 2  # at 500 (next mark 600) and at 700
 
 
-def test_spotcheck_belongs_to_one_transcript(tmp_path, monkeypatch):
+@pytest.fixture
+def tmp_data(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DERIVED", tmp_path / "derived")
     monkeypatch.setattr(config, "RAW", tmp_path / "raw")
+    return tmp_path
+
+
+def test_spotcheck_belongs_to_one_transcript(tmp_data, monkeypatch):
     monkeypatch.setattr(record, "play", lambda *a, **k: None)
-    answers = iter(["s"] + ["Y "] * 40)  # first word redrawn as not the chair; answers are normalized
+    # "not the chair" typed out is re-asked, not read as n; the first word is then redrawn; answers are normalized
+    answers = iter(["not the chair", "s", "yes"] + ["Y "] * 40)
     monkeypatch.setattr(builtins, "input", lambda _: next(answers))
     out = config.derived_dir("d")
     words = pd.DataFrame({"segment": 0, "start": [i * 1.0 for i in range(30)], "end": [i + 0.5 for i in range(30)],
@@ -50,14 +57,48 @@ def test_spotcheck_belongs_to_one_transcript(tmp_path, monkeypatch):
     transcribe.spotcheck("d")
     state = json.loads((out / "spotcheck.json").read_text())
     assert len(state["results"]) == 20 and len(state["redrawn"]) == 1 and all(r["pass"] for r in state["results"].values())
-    assert state["words_sha256"] == transcribe.sha256(out / "words.parquet")
+    assert state["words_sha256"] == fetch.sha256(out / "words.parquet")
 
-    words.assign(word=words.word + "x").to_parquet(out / "words.parquet", index=False)  # a re-transcription
-    answers = iter(["n"] * 40)
-    transcribe.spotcheck("d")
-    assert (out / "spotcheck.stale.json").exists()
-    fresh = json.loads((out / "spotcheck.json").read_text())
-    assert len(fresh["results"]) == 20 and not any(r["pass"] for r in fresh["results"].values())
+    for n, suffix in enumerate(["x", "xx"], 1):  # two re-transcriptions in a row: each sets the old answers aside
+        words.assign(word=words.word + suffix).to_parquet(out / "words.parquet", index=False)
+        answers = iter(["n"] * 40)
+        transcribe.spotcheck("d")
+        assert len(list(out.glob("spotcheck.stale.*.json"))) == n
+        fresh = json.loads((out / "spotcheck.json").read_text())
+        assert len(fresh["results"]) == 20 and not any(r["pass"] for r in fresh["results"].values())
+
+
+def test_transcribe_refuses_to_replace_words_without_force(tmp_data):
+    (config.derived_dir("d") / "words.parquet").write_bytes(b"spot-checked")
+    with pytest.raises(FileExistsError, match="--force"):
+        transcribe.transcribe("d")
+
+
+def test_cli_runs_the_model_only_when_asked(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(transcribe, "transcribe", lambda *a: calls.append(a) or {})
+    for argv in (["--help"], ["spot"], ["Spotcheck"], ["spotcheck", "2026-10-28"]):
+        with pytest.raises(SystemExit):
+            transcribe.main(argv)
+    assert calls == []
+    transcribe.main(["--date", "2026-10-28", "--force"])
+    assert calls == [("2026-10-28", True)]
+
+
+def test_checked_audio_requires_the_logged_capture_and_reports_partial(tmp_data):
+    raw = tmp_data / "raw" / "d"
+    raw.mkdir(parents=True)
+    (raw / "audio.wav").write_bytes(b"RIFF")
+    manifest = raw / "MANIFEST.json"
+    manifest.write_text("{}")
+    with pytest.raises(ValueError, match="not logged"):
+        transcribe.checked_audio("d")
+    manifest.write_text(json.dumps({"audio.wav": {"sha256": "0" * 64}}))
+    with pytest.raises(ValueError, match="does not match"):
+        transcribe.checked_audio("d")
+    entry = {"sha256": fetch.sha256(raw / "audio.wav"), "partial": "recording stopped by an error"}
+    manifest.write_text(json.dumps({"audio.wav": entry}))
+    assert transcribe.checked_audio("d") == (raw / "audio.wav", entry["sha256"], entry)
 
 
 def load_words():
@@ -70,10 +111,11 @@ def load_words():
 def test_gate2_ran_end_to_end():
     words = load_words()
     run = json.loads((OUT / "run.json").read_text())
-    assert len(words) > 0 and run["words"] == len(words) and run["words_sha256"] == transcribe.sha256(OUT / "words.parquet")
+    assert len(words) > 0 and run["words"] == len(words) and run["words_sha256"] == fetch.sha256(OUT / "words.parquet")
     assert run["model"] == transcribe.MODEL and run["model_revision"] == transcribe.MODEL_REVISION and run["runtime_s"] > 0
     manifest = json.loads((config.RAW / config.DATE / "MANIFEST.json").read_text())
     assert run["audio"]["sha256"] == manifest["audio.wav"]["sha256"]  # measured at transcription time, not copied
+    assert "partial" not in manifest["audio.wav"]
 
 
 def test_gate2_word_times_never_decrease():
@@ -86,10 +128,13 @@ def test_gate2_spot_check():
     if not path.exists():
         pytest.skip("spot check not done yet (uv run python transcribe.py spotcheck)")
     state = json.loads(path.read_text())
-    assert state["words_sha256"] == transcribe.sha256(OUT / "words.parquet"), "spot check is for another transcript"
+    assert state["words_sha256"] == fetch.sha256(OUT / "words.parquet"), "spot check is for another transcript"
     words = load_words()
+    assert state["seed"] == transcribe.SPOT_SEED
+    sample = transcribe.spot_sample(words, exclude=state["redrawn"])
+    assert set(state["results"]) == {str(i) for i in sample}, "results are not the fixed-seed sample"
     for i, r in state["results"].items():
         assert (words.word[int(i)], words.start[int(i)]) == (r["word"], r["start"])
     passed = sum(r["pass"] for r in state["results"].values())
     assert len(state["results"]) == transcribe.SPOT_N
-    assert passed >= 18 or {"words_sha256": state["words_sha256"], "passed": passed} == ACCEPTED_SPOT_CHECK
+    assert passed >= transcribe.SPOT_PASS or {"words_sha256": state["words_sha256"], "passed": passed} == ACCEPTED_SPOT_CHECK

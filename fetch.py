@@ -47,15 +47,26 @@ def _locked(path, timeout_s=10):
         os.remove(lock)
 
 
+def sha256(path):
+    """Hex sha256 of a file: the provenance hash in MANIFEST.json and run.json."""
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def write_atomic(path, text):
+    """Write to a temp file, then rename it over `path`, so a crash can't leave `path` truncated."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def record(date, name, **meta):
-    """Add or replace one MANIFEST entry. Written to a temp file then renamed, so a crash can't truncate it."""
+    """Add or replace one MANIFEST entry, written atomically under a lock."""
     path = raw_dir(date) / "MANIFEST.json"
     with _locked(path):
         manifest = json.loads(path.read_text()) if path.exists() else {}
         manifest[name] = meta
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        os.replace(tmp, path)
+        write_atomic(path, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
 
 def download(url, dest, expected_size=None, magic=None):

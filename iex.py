@@ -23,8 +23,6 @@ TRADE = struct.Struct("<BBq8sIqq")  # type, sale-condition flags, timestamp, sym
 QUOTE = struct.Struct("<BBq8sIqqI")  # type, flags, timestamp, symbol, bid size, bid, ask, ask size (42 bytes)
 TRADE_REPORT, TRADE_BREAK, QUOTE_UPDATE = 0x54, 0x42, 0x51
 
-DERIVED = config.DERIVED
-
 
 def _tick_ns(idb_body):
     """Nanoseconds per timestamp tick from an Interface Description Block's if_tsresol option (default 1 µs)."""
@@ -180,7 +178,7 @@ def build(date=config.DATE):
 
 def trades(symbol, date=config.DATE):
     """The iex_hist fetcher: standard columns (ts_utc_ns, price, size, symbol, source) plus sale_flags and trade_id."""
-    return pd.read_parquet(DERIVED / date / f"trades_{symbol}_iex.parquet")
+    return pd.read_parquet(config.DERIVED / date / f"trades_{symbol}_iex.parquet")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,6 @@ Loopback delivers no frames while nothing is playing, which would hide gaps. So 
 silence to the same output device: frames keep flowing through pauses, and frames vs wall clock stays honest.
 """
 import argparse
-import hashlib
 import time
 import wave
 from datetime import datetime, timezone
@@ -75,8 +74,8 @@ def record(out, seconds=None):
         p.terminate()
 
 
-def play(wav_path, t0, t1, pad_s=0.0, lead_s=0.25):
-    """Play seconds [t0 - pad, t1 + pad] of a 16-bit WAV on the default output device (spot checks in Gates 2-3).
+def play(wav_path, t0, t1, lead_s=0.25):
+    """Play seconds [t0, t1] of a 16-bit WAV on the default output device (spot checks in Gates 2-3).
     `lead_s` of silence is played first and last, so output-device start-up can't swallow a short word's onset."""
     import pyaudiowpatch as pyaudio
 
@@ -86,9 +85,9 @@ def play(wav_path, t0, t1, pad_s=0.0, lead_s=0.25):
         if w.getsampwidth() != 2:
             raise ValueError(f"{wav_path}: play() handles 16-bit WAVs only")
         rate, ch = w.getframerate(), w.getnchannels()
-        start = max(0, int((t0 - pad_s) * rate))
+        start = max(0, int(t0 * rate))
         w.setpos(min(start, w.getnframes()))
-        data = w.readframes(max(0, int((t1 + pad_s) * rate) - start))
+        data = w.readframes(max(0, int(t1 * rate) - start))
     silence = bytes(2 * ch * int(lead_s * rate))
     p = pyaudio.PyAudio()
     try:
@@ -183,9 +182,7 @@ def log_capture(date, wav, log, device, partial=False):
     with open(log) as f:
         rows = sum(1 for _ in f) - 1
     for path, extra in ((wav, {"seconds": seconds}), (log, {"rows": rows})):
-        with open(path, "rb") as f:
-            sha = hashlib.file_digest(f, "sha256").hexdigest()
-        fetch.record(date, path.name, sha256=sha, bytes=path.stat().st_size,
+        fetch.record(date, path.name, sha256=fetch.sha256(path), bytes=path.stat().st_size,
                      source=f"WASAPI loopback of the federalreserve.gov player ({device})",
                      fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                      **extra, **({"partial": "recording stopped by an error"} if partial else {}))
