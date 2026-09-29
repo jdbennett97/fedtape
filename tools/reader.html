@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Step 4 Reader</title>
+<style>
+  :root { --bg: #fafaf8; --fg: #1d1d1b; --muted: #6b6b66; --line: #d9d8d2; --accent: #1f5fbf; --ok: #1c7c3c; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #161615; --fg: #ecebe6; --muted: #9c9b94; --line: #3a3a36; --accent: #7aa7ee; --ok: #6cc28a; } }
+  body { background: var(--bg); color: var(--fg); font: 15px/1.45 system-ui, sans-serif; margin: 0 auto; max-width: 1000px; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.note { color: var(--muted); margin: 0 0 12px; }
+  fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 0 0 12px; padding: 10px 12px; }
+  legend { color: var(--muted); padding: 0 4px; }
+  label { margin-right: 12px; white-space: nowrap; }
+  input[type=number] { width: 90px; }
+  button { background: transparent; border: 1px solid var(--line); border-radius: 6px; color: var(--fg); cursor: pointer; margin: 2px 4px 2px 0; padding: 4px 10px; }
+  button:hover { border-color: var(--accent); }
+  button.primary { border-color: var(--accent); color: var(--accent); }
+  video { background: #000; border-radius: 6px; display: block; max-width: 100%; width: 100%; }
+  .readout { font: 14px ui-monospace, monospace; margin: 8px 0; }
+  .readout b { color: var(--accent); }
+  textarea { background: transparent; border: 1px solid var(--line); border-radius: 6px; color: var(--fg); font: 12px ui-monospace, monospace; width: 100%; }
+  #status { color: var(--ok); min-height: 1.4em; }
+  kbd { border: 1px solid var(--line); border-radius: 3px; font-size: 12px; padding: 0 4px; }
+</style>
+</head>
+<body>
+<h1>Step 4 Reader</h1>
+<p class="note">Reads clock flips and word onsets for the Step 4 anchor. Internet Archive clips are streamed from
+archive.org and never saved; audio.wav is opened from your disk. C-SPAN is read in the YouTube player instead
+(see tools/READING.md). Keys: <kbd>←</kbd>/<kbd>→</kbd> one frame (10 ms for audio), <kbd>Space</kbd> play/pause,
+<kbd>F</kbd> mark flip, <kbd>L</kbd> mark landmark.</p>
+
+<fieldset>
+  <legend>What to read</legend>
+  <label>Source <select id="source"></select></label>
+  <label id="fileLabel" hidden>audio.wav <input type="file" id="file" accept=".wav,audio/wav"></label>
+  <label>Task <select id="task"></select></label>
+  <label>Clip <input type="number" id="start" step="1"> to <input type="number" id="end" step="1"> s</label>
+  <button id="load" class="primary">Load</button>
+</fieldset>
+
+<video id="v" preload="auto"></video>
+<input type="range" id="seek" min="0" max="1" step="0.001" value="0" style="width: 100%;" aria-label="Position in clip">
+<div class="readout">frame time <b id="frame">–</b> · position <b id="pos">–</b> · file time <b id="ftime">–</b> ·
+  frame length <b id="fdur">–</b> · speed <b id="rate">1×</b></div>
+<div>
+  <button id="play" class="primary">Play / pause</button>
+  <button data-step="-1">◀ frame</button><button data-step="1">frame ▶</button>
+  <button data-nudge="-0.1">−0.1 s</button><button data-nudge="0.1">+0.1 s</button>
+  <button data-rate="1">1×</button><button data-rate="0.5">0.5×</button><button data-rate="0.25">0.25×</button>
+</div>
+
+<fieldset>
+  <legend>Mark</legend>
+  <label>Clock shows <input id="shows" placeholder="2:31 PM ET" size="14"></label>
+  <button id="markFlip" class="primary">Mark flip (this is the first frame showing that minute)</button>
+  <button id="markLm" class="primary">Mark onset</button> <span id="lmName"></span>
+  <div id="status"></div>
+</fieldset>
+
+<fieldset>
+  <legend>Readings (paste into data/raw/2026-09-16/anchor_readings.json, or into the chat)</legend>
+  <textarea id="out" rows="14" spellcheck="false"></textarea>
+  <button id="copy">Copy</button> <button id="undo">Undo last mark</button> <button id="clear">Clear all</button>
+</fieldset>
+
+<script>
+// Rough air time of audio t = 0 (UTC seconds of day), only to place search windows; the anchor itself comes
+// from the readings. Landmark audio times are official_words.parquet starts.
+const T0_GUESS = 18 * 3600 + 30 * 60 + 24;
+const FLIP_231 = { "CNBC": 1898.575, "FOX Business": 1898.925 };  // file time of the 2:31 PM ET flip (agents' reading)
+const LANDMARKS = { "good day": 13.46, "cherry pick": 519.68, "academically": 917.52, "dutifully": 1490.76, "benefits of it": 1724.75 };
+const SOURCES = {
+  "CNBC": { item: "CNBC_20260916_180000_Power_Lunch", fps: 59.94 },
+  "FOX Business": { item: "FBC_20260916_180000_Making_Money_With_Charles_Payne", fps: 59.94 },
+  "audio.wav": { local: true },
+};
+const $ = id => document.getElementById(id), v = $("v");
+let marks = load(), mediaTime = null, frameDurs = [], lastMedia = null, clipStart = 0;
+
+function load() { try { return JSON.parse(localStorage.getItem("fedtape-reader") || "[]"); } catch { return []; } }
+function save() { try { localStorage.setItem("fedtape-reader", JSON.stringify(marks)); } catch {} render(); }
+
+function tasks(src) {
+  const t = [];
+  if (!SOURCES[src].local) {
+    for (const m of [31, 45, 55]) {
+      const at = FLIP_231[src] + (m - 31) * 60;
+      t.push({ label: `flip to 2:${m} PM`, kind: "flip", shows: `2:${m} PM ET`, start: Math.floor(at - 8), end: Math.ceil(at + 4) });
+    }
+    for (const [name, a] of Object.entries(LANDMARKS)) {
+      const at = FLIP_231[src] + (T0_GUESS + a - (18 * 3600 + 31 * 60));
+      t.push({ label: `onset of "${name}"`, kind: "landmark", name, start: Math.floor(at - 40), end: Math.ceil(at + 40) });
+    }
+  } else {
+    for (const [name, a] of Object.entries(LANDMARKS))
+      t.push({ label: `onset of "${name}"`, kind: "landmark", name, start: Math.max(0, Math.floor(a - 4)), end: Math.ceil(a + 4) });
+  }
+  return t;
+}
+
+function fillSelect(sel, items, label, value = (x, i) => i) {
+  sel.innerHTML = ""; items.forEach((x, i) => sel.add(new Option(label(x), value(x, i))));
+}
+function currentTask() { return tasks($("source").value)[+$("task").value]; }
+function onSource() {
+  const src = $("source").value;
+  $("fileLabel").hidden = !SOURCES[src].local;
+  fillSelect($("task"), tasks(src), t => t.label);
+  onTask();
+}
+function onTask() {
+  const t = currentTask();
+  $("start").value = t.start; $("end").value = t.end;
+  if (t.shows) $("shows").value = t.shows;
+  $("lmName").textContent = t.kind === "landmark" ? `"${t.name}"` : "";
+}
+
+function loadClip() {
+  const src = $("source").value, s = SOURCES[src];
+  frameDurs = []; lastMedia = null; mediaTime = null;
+  if (s.local) {
+    const f = $("file").files[0];
+    if (!f) { status("Choose data/raw/2026-09-16/audio.wav first."); return; }
+    clipStart = 0;
+    if (v.dataset.file !== f.name) { v.src = URL.createObjectURL(f); v.dataset.file = f.name; }
+    const seek = () => { v.currentTime = +$("start").value; };
+    if (v.readyState >= 1) seek(); else v.addEventListener("loadedmetadata", seek, { once: true });
+  } else {
+    clipStart = +$("start").value;
+    delete v.dataset.file;
+    v.src = `https://archive.org/download/${s.item}/${s.item}.mp4?t=${clipStart}/${+$("end").value}&ignore=x.mp4`;
+  }
+  status(`Loaded ${src}, ${$("start").value}–${$("end").value} s.`);
+}
+
+// the displayed frame's own timestamp (media time), not the player's position
+function onFrame(now, meta) {
+  if (lastMedia !== null && !v.paused) {
+    const d = meta.mediaTime - lastMedia;
+    if (d > 0.005 && d < 0.1) { frameDurs.push(d); if (frameDurs.length > 60) frameDurs.shift(); }
+  }
+  lastMedia = meta.mediaTime; mediaTime = meta.mediaTime; if (!v.seeking) pending = null; show();
+  v.requestVideoFrameCallback(onFrame);
+}
+if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) v.requestVideoFrameCallback(onFrame);
+v.addEventListener("timeupdate", show); v.addEventListener("seeked", show);
+v.addEventListener("loadedmetadata", () => { $("seek").max = v.duration || 1; });
+v.addEventListener("timeupdate", () => { if (document.activeElement !== $("seek")) $("seek").value = v.currentTime; });
+$("seek").addEventListener("input", () => { v.currentTime = +$("seek").value; });  // no native controls: they cover the clocks
+
+function frameDur() {
+  if (frameDurs.length >= 10) { const s = [...frameDurs].sort((a, b) => a - b); return s[s.length >> 1]; }
+  return 1 / (SOURCES[$("source").value].fps || 100);
+}
+function isVideo() { return !SOURCES[$("source").value].local; }
+function show() {
+  const ft = isVideo() && mediaTime !== null ? mediaTime : null;
+  $("frame").textContent = ft === null ? "–" : ft.toFixed(3);
+  $("pos").textContent = v.currentTime.toFixed(3);
+  $("ftime").textContent = (clipStart + (ft ?? v.currentTime)).toFixed(3);
+  $("fdur").textContent = isVideo() ? (frameDur() * 1000).toFixed(2) + " ms" + (frameDurs.length >= 10 ? " (measured)" : " (assumed)") : "–";
+  $("rate").textContent = v.playbackRate + "×";
+}
+let pending = null;  // the frame a step is seeking to, so a quick second key press steps from it, not a stale frame
+function step(k) {
+  v.pause();
+  if (isVideo() && mediaTime !== null) {
+    const d = frameDur(), base = v.seeking && pending !== null ? pending : mediaTime;
+    pending = Math.max(0, base + k * d);
+    v.currentTime = pending + 0.25 * d;  // inside the target frame, so rounding can't land on its neighbor
+  } else v.currentTime = Math.max(0, v.currentTime + k * 0.01);
+}
+
+function status(msg) { $("status").textContent = msg; }
+function mark(kind) {
+  const t = currentTask(), src = $("source").value;
+  if (kind === "flip") {
+    if (!isVideo()) { status("Flips are read in the network clips, not audio.wav."); return; }
+    if (mediaTime === null) { status("No frame time yet: step one frame first."); return; }
+    const shows = $("shows").value.trim();
+    if (!/^\d{1,2}:\d{2}\s*[AP]/i.test(shows)) { status('Type what the clock shows, like "2:31 PM ET".'); return; }
+    marks.push({ source: src, kind, p: +(clipStart + mediaTime).toFixed(3), shows });
+    status(`Flip: ${shows} first shown at file ${(clipStart + mediaTime).toFixed(3)} s.`);
+  } else {
+    if (t.kind !== "landmark") { status("Pick a landmark task first."); return; }
+    const p = clipStart + v.currentTime;  // an onset is heard, not framed: the player's position
+    marks.push({ source: src, kind, name: t.name, p: +p.toFixed(3) });
+    status(`Onset of "${t.name}": ${p.toFixed(3)} s.`);
+  }
+  save();
+}
+
+function render() {
+  const out = { audio: { landmarks: {} }, networks: {} };
+  for (const m of marks) {
+    if (m.source === "audio.wav") { out.audio.landmarks[m.name] = m.p; continue; }
+    const n = out.networks[m.source] ??= { flips: [], landmarks: {} };
+    if (m.kind === "flip") n.flips.push({ p: m.p, shows: m.shows }); else n.landmarks[m.name] = m.p;
+  }
+  $("out").value = JSON.stringify(out, null, 2);
+}
+
+fillSelect($("source"), Object.keys(SOURCES), x => x, x => x);
+$("source").onchange = onSource; $("task").onchange = onTask; $("load").onclick = loadClip;
+$("play").onclick = () => { v.paused ? v.play() : v.pause(); };
+$("markFlip").onclick = () => mark("flip"); $("markLm").onclick = () => mark("landmark");
+document.querySelectorAll("[data-step]").forEach(b => b.onclick = () => step(+b.dataset.step));
+document.querySelectorAll("[data-nudge]").forEach(b => b.onclick = () => { v.pause(); v.currentTime = Math.max(0, v.currentTime + +b.dataset.nudge); });
+document.querySelectorAll("[data-rate]").forEach(b => b.onclick = () => { v.playbackRate = +b.dataset.rate; show(); });
+$("copy").onclick = () => navigator.clipboard.writeText($("out").value).then(() => status("Copied."));
+$("undo").onclick = () => { marks.pop(); save(); };
+$("clear").onclick = () => { if (confirm("Clear every mark?")) { marks = []; save(); } };
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+  if (e.key === "ArrowRight") { step(1); e.preventDefault(); }
+  else if (e.key === "ArrowLeft") { step(-1); e.preventDefault(); }
+  else if (e.key === " ") { v.paused ? v.play() : v.pause(); e.preventDefault(); }
+  else if (e.key === "f" || e.key === "F") mark("flip");
+  else if (e.key === "l" || e.key === "L") mark("landmark");
+});
+onSource(); render();
+</script>
+</body>
+</html>
