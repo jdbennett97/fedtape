@@ -6,12 +6,18 @@
 Both sides go through normalize(), then difflib.SequenceMatcher pairs the tokens. A matched official token takes its
 Whisper word's times. A run of unmatched tokens is spread evenly between its matched neighbors ("interpolated").
 Tokens before the first match or after the last are pinned to it ("clamped"). matched=False for both.
+
+When Whisper drops words (usually a repeat or false start), it gives their audio to a neighboring word, so the dropped
+tokens sit in a ~0 s gap at the boundary; they were said somewhere between the previous matched word's start and the
+next one's end. (Sharing the longer neighbor's time instead was tried and dropped: of the 20 Sep 16 chair runs it
+changed, 10 got better, 3 worse and 7 unclear, and it moved matched words up to 1.4 s off Whisper's times.)
 """
 import argparse
 import difflib
 import json
 import random
 import re
+import unicodedata
 
 import numpy as np
 import pandas as pd
@@ -23,13 +29,16 @@ NUMBERS = {w: str(i) for i, w in enumerate("zero one two three four five six sev
 TOKEN = re.compile(r"[a-z0-9]+(?:['/][a-z0-9]+)*")  # keeps "it's" and "1/4" whole
 MAX_RUN_S = 5.0  # Gate 3: no interpolated run within a chair turn spans more than this
 SPOT_N, SPOT_PASS, SPOT_SEED, SPOT_RUNS = 10, 9, 2026, 3  # Gate 3: the middles of the 3 longest runs + 7 random
+INPUTS = ("turns", "words", "official_words")  # the files whose hashes align_stats.json records
 
 
 def normalize(text):
     """Lowercase tokens without punctuation, the same rules for both sides: "4-1/4 Percent," -> ["4", "1/4", "percent"].
     Hyphens, dashes and decimal points split ("4.1" -> "4", "1", as Whisper writes it as two words); "U.S." -> "us";
-    "%" -> "percent"; zero to ten -> digits; bracketed notes such as "[inaudible]" are dropped."""
-    s = re.sub(r"\[[^\]]*\]", " ", text.lower().replace("’", "'").replace("%", " percent "))
+    "%" -> "percent"; zero to ten -> digits; accent marks are dropped ("José" -> "jose"; NFD, so "½" or "¹" are not
+    turned into digits); bracketed notes such as "[inaudible]" are dropped."""
+    s = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    s = re.sub(r"\[[^\]]*\]", " ", s.lower().replace("’", "'").replace("%", " percent "))
     s = re.sub(r"(?<=[a-z])\.(?=[a-z])", "", s)
     s = re.sub(r"[—–-]|(?<=\d)\.(?=\d)", " ", s)
     return [NUMBERS.get(t, t) for t in TOKEN.findall(s)]
@@ -97,6 +106,8 @@ def runs(df):
 
 def stats(df, ops):
     err, chair = token_errors(ops, len(df)), (df.role == "chair").to_numpy()
+    if not chair.any():
+        raise ValueError(f"no chair words: is config.CHAIR ({config.CHAIR!r}) the label this transcript uses?")
     r = runs(df)
     chair_runs, other_runs = r[r.role == "chair"].span_s, r[r.role != "chair"].span_s
     return {"tokens": len(df), "chair_tokens": int(chair.sum()),
@@ -116,16 +127,30 @@ def build(date=config.DATE):
     out = config.derived_dir(date)
     df, ops = align(official_tokens(pd.read_parquet(out / "turns.parquet")),
                     whisper_tokens(pd.read_parquet(out / "words.parquet")))
-    df.to_parquet(out / "official_words.parquet", index=False)
-    s = {**stats(df, ops), **{f"{name}_sha256": fetch.sha256(out / f"{name}.parquet")
-                              for name in ("turns", "words", "official_words")}}
-    fetch.write_atomic(out / "align_stats.json", json.dumps(s, indent=2) + "\n")
+    s = stats(df, ops)
+    json.dumps(s, allow_nan=False)  # bad stats (no chair words, NaN) fail here, before either file is written;
+    df.to_parquet(out / "official_words.parquet", index=False)  # a crash between the two writes is caught by check_current
+    s |= {f"{name}_sha256": fetch.sha256(out / f"{name}.parquet") for name in INPUTS}
+    fetch.write_atomic(out / "align_stats.json", json.dumps(s, indent=2, allow_nan=False) + "\n")
     return s
+
+
+def check_current(date=config.DATE):
+    """Raise unless official_words.parquet is the one align.py last built, from the current turns and words."""
+    out = config.DERIVED / date
+    path = out / "align_stats.json"
+    s = json.loads(path.read_text()) if path.exists() else {}
+    changed = [name for name in INPUTS if not (out / f"{name}.parquet").exists()
+               or s.get(f"{name}_sha256") != fetch.sha256(out / f"{name}.parquet")]
+    if changed:
+        raise ValueError(f"{', '.join(changed)}.parquet changed (or align_stats.json is missing) since align.py last "
+                         "ran: re-run `uv run python align.py`")
 
 
 def spot_picks(df, n=SPOT_N, seed=SPOT_SEED, longest=SPOT_RUNS):
     """Row numbers to hear: the middle token of each of the `longest` longest chair runs, then random unmatched chair
-    tokens from one fixed shuffle."""
+    tokens from one fixed shuffle. Two picks can be pinned at one instant (a dropped repeat's tokens share it); each is
+    still its own word, and skipping them would take the riskiest words out of the sample."""
     r = runs(df)
     top = r[r.role == "chair"].nlargest(longest, "span_s")
     picks = [int(m) for m in (top["first"] + top["last"]) // 2]
@@ -138,12 +163,16 @@ def spotcheck(date=config.DATE):
     """Gate 3: for each pick, hear 1 s either side of its pinned time; y = the word is in the clip. Saved as you go."""
     import spot
 
+    check_current(date)  # never play an alignment built from an older transcript
     out = config.derived_dir(date)
     df = pd.read_parquet(out / "official_words.parquet")
     wav = config.RAW / date / "audio.wav"
     path = out / "align_spotcheck.json"
     state = spot.load(path, official_words_sha256=fetch.sha256(out / "official_words.parquet"), seed=SPOT_SEED)
-    for i in spot_picks(df):
+    picks = spot_picks(df)
+    if len(picks) < SPOT_N:
+        raise ValueError(f"only {len(picks)} unmatched chair words: the Gate 3 spot check needs {SPOT_N}")
+    for i in picks:
         if str(i) in state["results"]:
             continue
         w = df.iloc[i]
