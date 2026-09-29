@@ -92,7 +92,7 @@ function save() { try { localStorage.setItem("fedtape-reader", JSON.stringify(ma
 function tasks(src) {
   const t = [];
   if (!SOURCES[src].local) {
-    for (const m of [31, 45, 55]) {
+    for (const m of [31, 45, 55, 59]) {  // 2:59 checks the recording's timeline near "benefits of it"
       const at = FLIP_231[src] + (m - 31) * 60;
       t.push({ label: `flip to 2:${m} PM`, kind: "flip", shows: `2:${m} PM ET`, start: Math.floor(at - 8), end: Math.ceil(at + 4) });
     }
