@@ -24,7 +24,9 @@ uv run python -m http.server 8765 --bind 127.0.0.1 --directory tools
 ```
 Then open <http://localhost:8765/reader.html>. Archive clips are streamed from archive.org and never saved.
 - Keys: `←`/`→` step one frame (10 ms for audio.wav), `Space` plays or pauses, `F` marks a flip, `L` marks an onset.
-- The readout shows the displayed frame's own time, not the player's position, so flips are exact to the frame.
+- Keep the reader window on screen: frame times only arrive while the page is visible.
+- The readout shows the displayed frame's own time, not the player's position, so flips are exact to the frame within a clip. (A clip's start snaps by up to a frame; `anchor.py` allows for it.)
+- Marks go to what is **loaded**, not to what the menus show, and the speed you pick stays across Loads. After typing in a box, press `Enter` to get the keys back. Ctrl/Alt/Cmd shortcuts are never read as marks.
 
 ## 1. audio.wav (reader)
 1. Source **audio.wav**, then choose `data/raw/2026-09-16/audio.wav` in the file box.
@@ -36,9 +38,9 @@ Then open <http://localhost:8765/reader.html>. Archive clips are streamed from a
 ## 2. CNBC and FOX Business (reader)
 - **Flips.** For each "flip to 2:31 / 2:45 / 2:55 PM" task:
   1. **Load**, then step with `→` until the clock shows the new minute.
-  2. Type what it shows in **Clock shows**, for example `2:31 PM ET`.
+  2. Type what it shows in **Clock shows**, with its zone, for example `2:31 PM ET`, then press `Enter`.
      - CNBC's clock rotates Eastern / Central / Pacific. Type the zone it shows, for example `1:31 PM CT`.
-  3. Press `F`.
+  3. Press `F`. Marking the same minute again replaces the earlier reading.
 - **Onsets.** Same as audio.wav. Each window is 80 s long, centered on a rough guess, so listen for the word.
 
 ## 3. C-SPAN (YouTube player, by hand)
@@ -48,7 +50,7 @@ Watch only. No scripts, extensions or recording: YouTube's Terms bar automated a
 3. **Flips.** The clock is in two places: top right ("WASHINGTON, DC / FEDERAL RESERVE / 2:30 PM") and bottom right ("LIVE ■ 2:30 PM ET", alternating with PT).
    1. Pause just before the minute changes.
    2. Step one frame with `.` (and `,` to go back) until the first frame showing the new minute.
-   3. Write down `t:` and the minute.
+   3. Write down `t:` and the minute with its zone, like `2:31 PM ET` (the lower bug shows ET or PT).
 
    Do 2:31 (near t ≈ 175.5), 2:33 (≈ 295.5) and 2:58 (≈ 1,795.5). After every seek, check that the picture actually moved before reading: the player can keep showing a stale frame.
 4. **Onsets.**

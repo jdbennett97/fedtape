@@ -13,7 +13,7 @@ import argparse
 import json
 import re
 import statistics
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -21,7 +21,23 @@ import pandas as pd
 import config
 import fetch
 
-LANDMARKS = ("good day", "cherry pick", "academically", "dutifully", "benefits of it")
+# Per event: the recordings that show a clock, and 5 landmarks the chair says once. A network's flip window is
+# flip_frames frames: 1 because the clock passed M:00 during the frame before the flip, +1 because a graphics clock can
+# draw its minute a frame late (seen on C-SPAN), +1 when p is a player position that can sit anywhere in its frame
+# (YouTube's Stats for nerds t:) rather than the frame's own time (tools/reader.html). `resolution` is how finely p is
+# known: YouTube shows 0.01 s; an Internet Archive clip's t = 0 snaps to a source frame and an AAC frame (~0.04 s).
+ARCHIVE_FPS = 60000 / 1001
+SOURCES = {
+    "2026-09-16": {
+        "landmarks": ("good day", "cherry pick", "academically", "dutifully", "benefits of it"),
+        "networks": {
+            "C-SPAN": {"recording": "youtube:r6tix5NqUK4", "fps": 30.0, "flip_frames": 3, "resolution": 0.01},
+            "CNBC": {"recording": "archive:CNBC_20260916_180000_Power_Lunch", "fps": ARCHIVE_FPS,
+                     "flip_frames": 2, "resolution": 0.04},
+            "FOX Business": {"recording": "archive:FBC_20260916_180000_Making_Money_With_Charles_Payne",
+                             "fps": ARCHIVE_FPS, "flip_frames": 2, "resolution": 0.04}}},
+}
+LANDMARKS = SOURCES[config.DATE]["landmarks"]
 READ_S = 0.15  # one landmark onset read at 0.25x, the same way in the network recording and in audio.wav
 CLOCK_ALLOWANCE_S = 0.5  # on-screen clocks and recordings' A/V sync can't be checked against UTC after the fact
 ROOM_DELAY_S = (0.2, 3.0)  # room -> network air, one-sided and unknown
@@ -29,9 +45,16 @@ MAX_NETWORK_SPREAD_S, MAX_LANDMARK_SPREAD_S = 1.0, 0.5
 MIN_NETWORKS, MIN_FLIPS = 3, 2
 ZONES = {"ET": "America/New_York", "CT": "America/Chicago", "MT": "America/Denver", "PT": "America/Los_Angeles"}
 ZONE_WORDS = {"EASTERN": "ET", "CENTRAL": "CT", "MOUNTAIN": "MT", "PACIFIC": "PT"}
-SHOWS = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*([AP])\.?\s*M?\.?\s*([A-Z]+)\s*$")
+# "2:31 PM ET", "2:31P EASTERN", "1:31P MOUNTAIN": the M of PM needs a word boundary, or it would eat MOUNTAIN's M
+SHOWS = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*([AP])(?:\.?\s*M\b\.?)?\s*([A-Z]+)\s*$")
 X_EPOCH_MS = 1288834974657
 NEWSQUAWK_RESOLUTION_S = 1.0  # feed stamps are whole seconds
+
+
+def sources(date):
+    if date not in SOURCES:
+        raise ValueError(f"no Step 4 sources for {date}: add its clock recordings and landmarks to anchor.SOURCES")
+    return SOURCES[date]
 
 
 def minute_utc(shows, date=config.DATE):
@@ -41,21 +64,19 @@ def minute_utc(shows, date=config.DATE):
         raise ValueError(f"can't read clock text {shows!r} (expected like '2:31 PM ET')")
     h, mm, ap, zone = int(m[1]), int(m[2]), m[3], ZONE_WORDS.get(m[4], m[4])
     if zone not in ZONES or not (1 <= h <= 12 and mm < 60):
-        raise ValueError(f"can't read clock text {shows!r}")
+        raise ValueError(f"can't read clock text {shows!r} (expected like '2:31 PM ET')")
     h = h % 12 + (12 if ap == "P" else 0)
     local = datetime.fromisoformat(date).replace(hour=h, minute=mm, tzinfo=ZoneInfo(ZONES[zone]))
     return local.astimezone(timezone.utc)
 
 
 def clock_offset(flips, fps, flip_frames=2, resolution=0.01, date=config.DATE):
-    """The network clock's reading at position 0, from its minute flips.
+    """The network clock's reading at position 0, from its minute flips (see SOURCES for flip_frames/resolution).
 
-    A flip read at p (the first frame showing minute M) means the clock passed M:00 within the `flip_frames` frames
-    ending at p, so clock(0) lies in [M - p, M - p + flip_frames / fps), widened by half the reading `resolution` on
-    each side. Two frames: one because a player position can sit anywhere inside the frame, one because a graphics
-    clock can draw its minute a frame late (seen on C-SPAN, 2026-09-28).
-    -> (lo, hi) in Unix seconds; raises if the flips don't overlap (a cut, a skipped frame or a drifting clock)."""
-    if len(flips) < 1:
+    A flip read at p (the first frame showing minute M) puts clock(0) in [M - p, M - p + flip_frames / fps), widened
+    by half the reading `resolution` on each side. -> (lo, hi) in Unix seconds; raises if the flips don't overlap
+    (a cut, a skipped frame or a drifting clock)."""
+    if not flips:
         raise ValueError("no clock flips")
     lows = [minute_utc(f["shows"], date).timestamp() - f["p"] - resolution / 2 for f in flips]
     lo, hi = max(lows), min(low + flip_frames / fps + resolution for low in lows)
@@ -86,11 +107,11 @@ def et(t):
     return datetime.fromtimestamp(t, config.ET).isoformat(timespec="milliseconds")
 
 
-def audio_landmarks(readings, words):
+def audio_landmarks(readings, words, landmarks):
     """Landmark onsets in audio.wav: the user's readings, else Whisper's word starts (flagged)."""
     read = readings.get("audio", {}).get("landmarks", {})
     out = {}
-    for name in LANDMARKS:
+    for name in landmarks:
         t, n = phrase_start(words, name)
         if n != 1:
             raise ValueError(f"landmark {name!r} occurs {n} times in the transcript")
@@ -99,20 +120,34 @@ def audio_landmarks(readings, words):
 
 
 def network_anchor(net, audio, date=config.DATE):
-    """One network: its clock offset, and t0 (air time of audio t = 0) from each landmark."""
-    lo, hi = clock_offset(net["flips"], net["fps"], net.get("flip_frames", 2), net.get("resolution", 0.01), date)
+    """One network: its readings, its clock offset, and t0 (air time of audio t = 0) from each landmark.
+    A network that can't be used says why under "unusable" instead of raising."""
+    out = {k: net.get(k) for k in ("recording", "fps", "flip_frames", "resolution")}
+    out |= {"flips": net.get("flips", []), "landmarks": net.get("landmarks", {})}
+    try:
+        minutes = {minute_utc(f["shows"], date) for f in out["flips"]}
+        if len(minutes) < MIN_FLIPS:
+            raise ValueError(f"{len(minutes)} distinct clock minutes read; need {MIN_FLIPS}")
+        lo, hi = clock_offset(out["flips"], net["fps"], net.get("flip_frames", 2), net.get("resolution", 0.01), date)
+    except ValueError as e:
+        return out | {"unusable": str(e)}
     offset = (lo + hi) / 2
-    t0 = {k: offset + float(p) - audio[k]["p"] for k, p in net["landmarks"].items() if k in audio}
+    t0 = {k: offset + float(p) - audio[k]["p"] for k, p in out["landmarks"].items() if k in audio}
     vals = list(t0.values())
-    return {"recording": net.get("recording"), "fps": net["fps"], "flips": len(net["flips"]),
-            "clock_at_p0_utc": iso(offset), "clock_at_p0": offset, "clock_half_width_s": (hi - lo) / 2,
-            "landmark_t0_utc": {k: iso(v) for k, v in t0.items()}, "landmark_t0": t0,
-            "t0": statistics.median(vals) if vals else None,
+    out |= {"distinct_minutes": len(minutes), "clock_at_p0_utc": iso(offset), "clock_at_p0": offset,
+            "clock_half_width_s": (hi - lo) / 2, "landmark_t0_utc": {k: iso(v) for k, v in t0.items()},
+            "landmark_t0": t0, "t0": statistics.median(vals) if vals else None,
             "landmark_spread_s": (max(vals) - min(vals)) if len(vals) > 1 else 0.0}
+    missing = sorted(set(audio) - set(t0))
+    if missing:
+        out["unusable"] = f"landmarks not read: {', '.join(missing)}"
+    return out
 
 
-def headline_check(bounds, words, room_lo):
-    """Every headline came after its words were said, so room t0 < post time - phrase start. -> per-kind summary."""
+def headline_check(bounds, words, room_lo, air_t0):
+    """A headline comes after its words were said: room t0 < post time - phrase start, for every bound. Checked
+    against room time, not air time, because a desk on a faster feed can post before a network airs the words.
+    -> per kind: the tightest bound, whether the room window's earliest time is before it, and its margin."""
     out = {}
     for kind in ("x_post", "newsquawk_feed"):
         rows = []
@@ -125,27 +160,30 @@ def headline_check(bounds, words, room_lo):
             tightest, b = min(rows, key=lambda r: r[0])
             out[kind] = {"n": len(rows), "room_t0_before_utc": iso(tightest), "room_t0_before": tightest,
                          "tightest": {"source": b["source"], "ref": b["ref"], "phrase": b["phrase"]},
-                         "consistent": bool(room_lo < tightest)}
+                         "margin_after_air_s": round(tightest - air_t0, 3), "consistent": bool(room_lo < tightest)}
     return out
 
 
 def youtube_cross_check(offset, video, meta):
-    """C-SPAN's clock offset against YouTube's start-based (S) and end-based (E) p = 0 estimates."""
+    """C-SPAN's clock offset against YouTube's start-based (S) and end-based (E) p = 0 estimates. The API's length
+    is whole seconds, rounded up (1956 s for a 1955.02 s video), so E is a 1 s range."""
     live = meta[video]["live"]
     s = datetime.fromisoformat(live["actualStartTime"].replace("Z", "+00:00")).timestamp()
     e = datetime.fromisoformat(live["actualEndTime"].replace("Z", "+00:00")).timestamp() - meta[video]["length_s"]
-    return {"video": video, "S_utc": iso(s), "E_utc": iso(e), "clock_minus_S_s": round(offset - s, 3),
-            "clock_minus_E_s": round(offset - e, 3)}
+    return {"video": video, "S_utc": iso(s), "E_utc_range": [iso(e), iso(e + 1)],
+            "clock_minus_S_s": round(offset - s, 3), "clock_minus_E_s_range": [round(offset - e - 1, 3), round(offset - e, 3)]}
 
 
 def compute(readings, words, bounds=(), youtube=None, date=config.DATE):
     """The anchor and every Gate 4 check from hand readings (pure: no files)."""
-    audio = audio_landmarks(readings, words)
-    known = template()["networks"]  # a pasted reader block has only flips and landmarks: keep each network's fps etc.
-    nets = {name: network_anchor({**known.get(name, {}), **net}, audio, date)
+    src = sources(date)
+    audio = audio_landmarks(readings, words, src["landmarks"])
+    # how each known recording is read (fps, flip window, resolution) comes from SOURCES, never from a stale readings
+    # file; the readings supply only what was read: flips and landmarks
+    known = src["networks"]
+    nets = {name: network_anchor({**net, **known.get(name, {})}, audio, date)
             for name, net in readings.get("networks", {}).items()}
-    usable = {k: v for k, v in nets.items() if v["flips"] >= MIN_FLIPS and v["t0"] is not None
-              and set(v["landmark_t0"]) == set(LANDMARKS)}
+    usable = {k: v for k, v in nets.items() if "unusable" not in v}
     t0s = [v["t0"] for v in usable.values()]
     air_t0 = statistics.median(t0s) if t0s else None
     spread = (max(t0s) - min(t0s)) if t0s else None
@@ -162,15 +200,14 @@ def compute(readings, words, bounds=(), youtube=None, date=config.DATE):
         result["gate"] = {"networks": False}
         return result
     room = (air_t0 - ROOM_DELAY_S[1] - u, air_t0 - ROOM_DELAY_S[0] + u)
-    good_day = air_t0 + audio["good day"]["p"]
-    heads = headline_check(bounds, words, room[0])
-    result.update({
-        "air_t0_utc": iso(air_t0), "air_t0": air_t0, "air_t0_et": et(air_t0),
-        "network_spread_s": round(spread, 3),
-        "room_t0_window_utc": [iso(room[0]), iso(room[1])], "room_delay_assumed_s": list(ROOM_DELAY_S),
-        "good_day_air_utc": iso(good_day), "good_day_air_et": et(good_day),
-        "headline_bounds": heads})
-    cspan = next((v for v in nets.values() if (v["recording"] or "").startswith("youtube:")), None)
+    good_day = air_t0 + audio[src["landmarks"][0]]["p"]
+    heads = headline_check(bounds, words, room[0], air_t0)
+    result |= {"air_t0_utc": iso(air_t0), "air_t0": air_t0, "air_t0_et": et(air_t0),
+               "network_spread_s": round(spread, 3),
+               "room_t0_window_utc": [iso(room[0]), iso(room[1])], "room_t0_window": list(room),
+               "room_delay_assumed_s": list(ROOM_DELAY_S),
+               "good_day_air_utc": iso(good_day), "good_day_air_et": et(good_day), "headline_bounds": heads}
+    cspan = next((v for v in usable.values() if (v["recording"] or "").startswith("youtube:")), None)
     if cspan and youtube:
         result["youtube_cross_check"] = youtube_cross_check(cspan["clock_at_p0"], cspan["recording"][8:], youtube)
     lo_et = datetime.fromisoformat(date).replace(hour=14, minute=30, tzinfo=config.ET).timestamp()
@@ -179,24 +216,18 @@ def compute(readings, words, bounds=(), youtube=None, date=config.DATE):
         "audio_landmarks_read": all(a["from"] == "reading" for a in audio.values()),
         "no_cuts": all(v["landmark_spread_s"] <= MAX_LANDMARK_SPREAD_S for v in usable.values()),
         "networks_agree": spread <= MAX_NETWORK_SPREAD_S,
-        "x_headlines_hold": heads.get("x_post", {}).get("consistent", True),
+        "x_headlines_hold": heads.get("x_post", {}).get("consistent", False),  # no X bounds checked: not held
         "coarse_bound": lo_et <= good_day <= lo_et + 15 * 60,
+        "youtube_cross_check_recorded": "youtube_cross_check" in result,
     }
     return result
 
 
-def template():
-    """The readings file to fill in. `resolution`: how finely positions are read (YouTube's Stats for nerds shows
-    0.01 s; tools/reader.html shows the frame's own time to 1 ms)."""
-    def net(recording, fps, resolution):
-        return {"recording": recording, "fps": fps, "flip_frames": 2, "resolution": resolution, "flips": [],
-                "landmarks": {}}
-    return {"read_by": "", "read_utc": "", "notes": "",
-            "audio": {"landmarks": {}},
-            "networks": {
-                "C-SPAN": net("youtube:r6tix5NqUK4", 30.0, 0.01),
-                "CNBC": net("archive:CNBC_20260916_180000_Power_Lunch", 59.94, 0.001),
-                "FOX Business": net("archive:FBC_20260916_180000_Making_Money_With_Charles_Payne", 59.94, 0.001)}}
+def template(date=config.DATE):
+    """The readings file to fill in (tools/READING.md)."""
+    nets = {name: {"recording": net["recording"], "flips": [], "landmarks": {}}
+            for name, net in sources(date)["networks"].items()}
+    return {"read_by": "", "read_utc": "", "notes": "", "audio": {"landmarks": {}}, "networks": nets}
 
 
 def build(date=config.DATE):
@@ -212,9 +243,9 @@ def build(date=config.DATE):
     fetch.record(date, path.name, sha256=fetch.sha256(path), bytes=path.stat().st_size,
                  source="hand readings (tools/READING.md); re-logged each time anchor.py runs",
                  fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    result["inputs"] = {name: fetch.sha256(p) for name, p in
+    result["inputs"] = {name: fetch.sha256(p) if p.exists() else None for name, p in
                         (("anchor_readings", path), ("official_words", out / "official_words.parquet"),
-                         ("headline_bounds", bounds_path), ("youtube_start_test", yt_path)) if p.exists()}
+                         ("headline_bounds", bounds_path), ("youtube_start_test", yt_path))}
     fetch.write_atomic(out / "anchor.json", json.dumps(result, indent=2, allow_nan=False) + "\n")
     return result
 
@@ -228,12 +259,15 @@ def main(argv=None):
         path = fetch.raw_dir(args.date) / "anchor_readings.json"
         if path.exists():
             raise FileExistsError(f"{path} exists")
-        fetch.write_atomic(path, json.dumps(template(), indent=2) + "\n")
+        fetch.write_atomic(path, json.dumps(template(args.date), indent=2) + "\n")
         fetch.record(args.date, path.name, sha256=fetch.sha256(path), bytes=path.stat().st_size,
                      source="hand readings template", fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
         print(path)
         return
     r = build(args.date)
+    for name, v in r["networks"].items():
+        if "unusable" in v:
+            print(f"{name}: not used ({v['unusable']})")
     print(json.dumps({k: r.get(k) for k in ("air_t0_utc", "uncertainty_s", "network_spread_s", "room_t0_window_utc",
                                             "good_day_air_et", "gate")}, indent=2))
 

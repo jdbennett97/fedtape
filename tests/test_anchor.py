@@ -1,5 +1,6 @@
 """Step 4 / Gate 4."""
 import ast
+import copy
 import json
 import math
 from datetime import datetime, timezone
@@ -14,31 +15,39 @@ import config
 RAW, OUT = config.RAW / config.DATE, config.DERIVED / config.DATE
 T = datetime(2026, 9, 16, 18, 30, 26, tzinfo=timezone.utc).timestamp()  # a made-up air time of audio t = 0
 AUDIO = {"good day": 13.46, "cherry pick": 519.68, "academically": 917.52, "dutifully": 1490.76, "benefits of it": 1724.75}
+PHRASES = {"inflation is the problem": [1301.13], "on a timelier basis": [298.79, 1532.04]}  # the second is said twice
 
 
-def words():
-    """A tiny transcript holding each landmark once, plus a headline phrase."""
+def words(extra=()):
+    """A tiny transcript: each landmark once, a headline phrase once, and one phrase said twice."""
     rows = [("filler", 0.0)]
-    for phrase, t in {**AUDIO, "inflation is the problem": 1301.13}.items():
+    for phrase, t in [*AUDIO.items(), *((p, t) for p, ts in PHRASES.items() for t in ts), *extra]:
         rows += [(w, t + 0.2 * k) for k, w in enumerate(phrase.split())]
     rows.sort(key=lambda r: r[1])
     return pd.DataFrame(rows, columns=["word", "t_audio_start"])
 
 
-def network(clock_at_p0, delay, fps, minutes=("2:31 PM ET", "2:45 PM ET")):
+def network(clock_at_p0, delay, fps, minutes=("2:31 PM ET", "2:45 PM ET"), flip_frames=2, resolution=0.001):
     """Readings for a network whose clock reads clock_at_p0 at p = 0 and which airs audio t0 at T + delay."""
-    flips = []
-    for shows in minutes:
-        m = anchor.minute_utc(shows).timestamp()
-        flips.append({"p": math.ceil((m - clock_at_p0) * fps) / fps, "shows": shows})  # the first frame past M:00
+    flips = [{"p": math.ceil((anchor.minute_utc(m).timestamp() - clock_at_p0) * fps) / fps, "shows": m}  # 1st frame past M
+             for m in minutes]
     marks = {k: t + (T + delay) - clock_at_p0 for k, t in AUDIO.items()}
-    return {"recording": "archive:x", "fps": fps, "flips": flips, "landmarks": marks}
+    return {"recording": "archive:x", "fps": fps, "flip_frames": flip_frames, "resolution": resolution,
+            "flips": flips, "landmarks": marks}
 
 
 def readings():
     return {"audio": {"landmarks": dict(AUDIO)},
             "networks": {"A": network(T - 150.1, -0.2, 30.0), "B": network(T - 1900.3, 0.0, 59.94),
                          "C": network(T - 1899.9, 0.3, 59.94)}}
+
+
+def x_bound(post_utc, phrase="inflation is the problem"):
+    return {"kind": "x_post", "source": "s", "ref": str((round(post_utc * 1000) - anchor.X_EPOCH_MS) << 22),
+            "phrase": phrase}
+
+
+GOOD = [x_bound(T + 1400)]  # posted ~99 s after 'inflation is the problem' aired
 
 
 def test_dst():
@@ -50,10 +59,12 @@ def test_dst():
 
 def test_minute_utc_reads_each_networks_clock_text():
     want = datetime(2026, 9, 16, 18, 31, tzinfo=timezone.utc)
-    for shows in ("2:31 PM ET", "2:31P EASTERN", "1:31P CENTRAL", "11:31 AM PT", "2:31 p.m. et"):
+    for shows in ("2:31 PM ET", "2:31P EASTERN", "1:31P CENTRAL", "11:31 AM PT", "2:31 p.m. et", "12:31P MOUNTAIN",
+                  "12:31P MT", "12:31 PM MT", "2:31PM ET"):
         assert anchor.minute_utc(shows) == want, shows
-    with pytest.raises(ValueError):
-        anchor.minute_utc("2:31")
+    for bad in ("2:31", "2:31 PM", "2:31 PM EDT", "13:31 PM ET"):
+        with pytest.raises(ValueError):
+            anchor.minute_utc(bad)
 
 
 def test_clock_offset_from_the_c_span_flips_and_a_cut_fails():
@@ -67,44 +78,191 @@ def test_clock_offset_from_the_c_span_flips_and_a_cut_fails():
         anchor.clock_offset(flips, 30.0)
 
 
+def test_clock_offset_widens_by_half_the_reading_resolution_each_side():
+    edge = [{"p": 175.53, "shows": "2:31 PM ET"}, {"p": 295.60, "shows": "2:33 PM ET"}]  # 0.01 s-rounded positions
+    lo, hi = anchor.clock_offset(edge, 30.0)  # the defaults: 2 frames, 0.01 s
+    assert hi - lo == pytest.approx(0.00667, abs=1e-4)  # overlaps only because of the widening
+    with pytest.raises(ValueError):
+        anchor.clock_offset(edge, 30.0, 2, 0.0)
+    with pytest.raises(ValueError):  # 10 ms further is beyond the widening
+        anchor.clock_offset([edge[0], {"p": 295.61, "shows": "2:33 PM ET"}], 30.0, 2, 0.01)
+
+
 def test_x_post_id_decodes_to_milliseconds():
     assert anchor.iso(anchor.x_post_utc("2100294521519059015")) == "2026-09-16T18:43:30.172Z"
 
 
-def test_compute_recovers_a_known_anchor_and_passes_every_check():
-    bounds = [{"kind": "x_post", "source": "s", "ref": str(((int((T + 1400) * 1000) - anchor.X_EPOCH_MS) << 22)),
-               "phrase": "inflation is the problem"}]  # posted ~99 s after the phrase aired
-    r = anchor.compute(readings(), words(), bounds)
+def test_compute_recovers_a_known_anchor_with_every_component_pinned():
+    rd = readings()
+    r = anchor.compute(rd, words(), GOOD)
     assert abs(r["air_t0"] - T) < 0.04  # the median network (delay 0), to within a frame of flip quantization
     assert r["gate"] == {"networks": True, "audio_landmarks_read": True, "no_cuts": True, "networks_agree": True,
-                         "x_headlines_hold": True, "coarse_bound": True}
-    assert r["network_spread_s"] == pytest.approx(0.5, abs=0.05)
-    assert r["uncertainty_s"] == pytest.approx(sum(r["uncertainty_components"].values()), abs=1e-3)
-    lo, hi = (datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp() for t in r["room_t0_window_utc"])
-    assert lo < T - 3.0 and T - 0.2 < hi
+                         "x_headlines_hold": True, "coarse_bound": True, "youtube_cross_check_recorded": False}
+    t0 = {}
+    for name, net in rd["networks"].items():  # each network: the clock interval's midpoint, then p_net - p_audio
+        lo, hi = anchor.clock_offset(net["flips"], net["fps"], net["flip_frames"], net["resolution"])
+        got = r["networks"][name]
+        assert got["clock_at_p0"] == (lo + hi) / 2 and got["clock_half_width_s"] == (hi - lo) / 2
+        t0[name] = got["t0"]
+        assert t0[name] == pytest.approx((lo + hi) / 2 + net["landmarks"]["good day"] - AUDIO["good day"], abs=1e-9)
+        assert got["flips"] == net["flips"] and got["landmarks"] == net["landmarks"]  # anchor.json keeps every reading
+    assert r["air_t0"] == sorted(t0.values())[1]
+    parts = r["uncertainty_components"]
+    widths = [r["networks"][n]["clock_half_width_s"] for n in t0]
+    assert parts == {"clock_resolution_s": round(max(widths), 4), "landmark_reading_s": 0.15,
+                     "within_network_spread_s": 0.0, "cross_network_spread_s": round((max(t0.values()) - min(t0.values())) / 2, 4),
+                     "clock_allowance_s": 0.5}
+    u = max(widths) + 0.15 + (max(t0.values()) - min(t0.values())) / 2 + 0.5
+    assert r["uncertainty_s"] == round(u, 3)
+    assert r["room_t0_window"] == pytest.approx([r["air_t0"] - 3.0 - u, r["air_t0"] - 0.2 + u], abs=1e-9)
+    assert r["good_day_air_et"] == anchor.et(r["air_t0"] + AUDIO["good day"])
 
 
-def test_gates_catch_disagreeing_networks_cuts_and_missing_audio_readings():
+def test_one_misread_landmark_leaves_the_median_and_shows_in_the_spread():
+    clean = anchor.compute(readings(), words(), GOOD)
     rd = readings()
-    rd["networks"]["C"]["landmarks"] = {k: p + 2.0 for k, p in rd["networks"]["C"]["landmarks"].items()}
-    assert not anchor.compute(rd, words())["gate"]["networks_agree"]
+    rd["networks"]["B"]["landmarks"]["dutifully"] += 0.4  # a late reading, under the 0.5 s no-cuts limit
+    rd["networks"]["C"]["landmarks"]["good day"] -= 0.3  # an early one, on the first landmark
+    r = anchor.compute(rd, words(), GOOD)
+    assert r["networks"]["B"]["t0"] == clean["networks"]["B"]["t0"] and r["networks"]["C"]["t0"] == clean["networks"]["C"]["t0"]
+    assert r["networks"]["B"]["landmark_spread_s"] == pytest.approx(0.4)
+    assert r["uncertainty_components"]["within_network_spread_s"] == pytest.approx(0.2, abs=1e-4)
+    assert r["gate"]["no_cuts"]
+
+
+@pytest.mark.parametrize("shift, agree", [(0.6, False), (0.4, True)])  # C's delay 0.3 -> 0.9 / 0.7: spread 1.1 / 0.9 s
+def test_networks_must_agree_within_1_s(shift, agree):
     rd = readings()
-    rd["networks"]["B"]["landmarks"]["dutifully"] += 1.0  # the network cut away and came back 1 s later
-    assert not anchor.compute(rd, words())["gate"]["no_cuts"]
+    rd["networks"]["C"]["landmarks"] = {k: p + shift for k, p in rd["networks"]["C"]["landmarks"].items()}
+    assert anchor.compute(rd, words(), GOOD)["gate"]["networks_agree"] is agree
+
+
+def test_a_cut_shows_as_landmark_spread():
     rd = readings()
-    rd["audio"]["landmarks"].pop("cherry pick")  # falls back to Whisper's word start, and says so
-    r = anchor.compute(rd, words())
+    rd["networks"]["B"]["landmarks"]["dutifully"] += 0.6  # the network cut away and came back 0.6 s later
+    assert not anchor.compute(rd, words(), GOOD)["gate"]["no_cuts"]
+
+
+@pytest.mark.parametrize("damage", ["one flip", "same flip twice", "no flips", "a landmark missing", "bad clock text"])
+def test_an_incomplete_network_is_left_out_with_a_reason(damage):
+    rd = readings()
+    c = rd["networks"]["C"]
+    if damage == "one flip":
+        c["flips"] = c["flips"][:1]
+    elif damage == "same flip twice":  # e.g. F pressed twice in the reader
+        c["flips"] = [c["flips"][0], dict(c["flips"][0])]
+    elif damage == "no flips":  # the template's C-SPAN block, not read yet
+        c["flips"] = []
+    elif damage == "a landmark missing":
+        del c["landmarks"]["academically"]
+    else:
+        c["flips"][1]["shows"] = "2:45 PM"
+    r = anchor.compute(rd, words(), GOOD)
+    assert r["usable_networks"] == ["A", "B"] and "unusable" in r["networks"]["C"] and not r["gate"]["networks"]
+
+
+def test_missing_audio_readings_fall_back_to_whisper_and_fail_the_gate():
+    rd = readings()
+    rd["audio"]["landmarks"].pop("cherry pick")
+    r = anchor.compute(rd, words(), GOOD)
     assert r["audio_landmarks"]["cherry pick"]["from"] == "whisper" and not r["gate"]["audio_landmarks_read"]
+
+
+def test_a_landmark_said_twice_is_an_error():
+    with pytest.raises(ValueError, match="occurs 2 times"):
+        anchor.compute(readings(), words(extra=[("dutifully", 1600.0)]), GOOD)
+
+
+def test_coarse_bound_fails_when_good_day_airs_after_2_45_pm():
     rd = readings()
-    del rd["networks"]["A"]
-    assert not anchor.compute(rd, words())["gate"]["networks"]
+    for net in rd["networks"].values():
+        net["landmarks"] = {k: p + 869.0 for k, p in net["landmarks"].items()}
+    r = anchor.compute(rd, words(), GOOD)
+    assert r["good_day_air_et"].startswith("2026-09-16T14:45:0") and not r["gate"]["coarse_bound"]
 
 
-def test_a_headline_posted_before_the_words_could_be_said_fails():
-    post_ms = int((T + 1301.13 - 5.0) * 1000)  # 5 s before the phrase aired: beyond the 3 s room delay allowed
-    bounds = [{"kind": "x_post", "source": "s", "ref": str((post_ms - anchor.X_EPOCH_MS) << 22),
-               "phrase": "inflation is the problem"}]
-    assert not anchor.compute(readings(), words(), bounds)["gate"]["x_headlines_hold"]
+def test_headline_gate_uses_room_time_and_the_tightest_bound():
+    air = anchor.compute(readings(), words(), GOOD)["air_t0"]
+    phrase_air = air + PHRASES["inflation is the problem"][0]
+    assert not anchor.compute(readings(), words(), [])["gate"]["x_headlines_hold"]  # nothing checked: not held
+    # 1 s before the phrase aired: allowed, a desk on a faster feed can beat network air (room time is earlier)
+    assert anchor.compute(readings(), words(), [x_bound(phrase_air - 1.0)])["gate"]["x_headlines_hold"]
+    # before even the earliest room time: impossible
+    r = anchor.compute(readings(), words(), GOOD + [early := x_bound(phrase_air - 3.0 - 1.5)])
+    assert not r["gate"]["x_headlines_hold"] and r["headline_bounds"]["x_post"]["tightest"]["ref"] == early["ref"]
+    assert r["headline_bounds"]["x_post"]["n"] == 2
+
+
+def test_a_phrase_said_twice_bounds_from_its_first_occurrence():
+    post = T + 1540.0
+    r = anchor.compute(readings(), words(), [x_bound(post, "on a timelier basis")])
+    assert r["headline_bounds"]["x_post"]["room_t0_before"] == pytest.approx(post - 298.79, abs=1e-3)  # not 1532.04
+
+
+def test_newsquawk_bounds_add_their_1_s_resolution_and_are_not_gated():
+    stamp = datetime(2026, 9, 16, 18, 52, 16, tzinfo=timezone.utc)
+    nq = {"kind": "newsquawk_feed", "source": "Newsquawk", "ref": stamp.isoformat().replace("+00:00", "Z"),
+          "phrase": "inflation is the problem"}
+    r = anchor.compute(readings(), words(), [nq])
+    assert r["headline_bounds"]["newsquawk_feed"]["room_t0_before"] == pytest.approx(stamp.timestamp() + 1.0 - 1301.13,
+                                                                                    abs=1e-3)  # abs: epoch-sized values
+    assert not r["gate"]["x_headlines_hold"]  # only X bounds count for the gate
+
+
+def test_how_each_sep_16_recording_is_read():
+    """Written out, not read back from SOURCES: C-SPAN is read from YouTube's t: (3 frames, 0.01 s); the Archive
+    clips from the reader's frame times (2 frames), with 0.04 s for a clip's start snapping to a frame."""
+    src = anchor.SOURCES["2026-09-16"]["networks"]
+    assert {k: (v["fps"], v["flip_frames"], v["resolution"]) for k, v in src.items()} == {
+        "C-SPAN": (30.0, 3, 0.01), "CNBC": (60000 / 1001, 2, 0.04), "FOX Business": (60000 / 1001, 2, 0.04)}
+
+
+def test_named_networks_take_their_reading_settings_from_sources():
+    """A pasted reader block has only flips and landmarks, and a stale readings file's settings don't win."""
+    src = anchor.SOURCES[config.DATE]["networks"]
+    rd = readings()
+    rd["networks"] = {}
+    for (name, cfg), delay in zip(src.items(), (-0.2, 0.0, 0.3)):
+        net = network(T - 150.1 - 1000 * delay, delay, cfg["fps"])
+        rd["networks"][name] = {"flips": net["flips"], "landmarks": net["landmarks"], "flip_frames": 1, "fps": 1.0}
+    r = anchor.compute(rd, words(), GOOD)
+    for name, cfg in src.items():
+        assert {k: r["networks"][name][k] for k in cfg} == cfg, name
+    assert r["gate"]["networks"]
+
+
+def test_c_span_is_read_with_a_3_frame_window():
+    """True clock(0) 18:28:04.480; 2:33 drawn a frame late and read 0.9 frame into it (t: 295.60). Two frames miss it."""
+    truth = datetime(2026, 9, 16, 18, 28, 4, 480000, tzinfo=timezone.utc).timestamp()
+    flips = [{"p": 175.53, "shows": "2:31 PM ET"}, {"p": 295.60, "shows": "2:33 PM ET"}]
+    lo, hi = anchor.clock_offset(flips, 30.0, 2, 0.01)
+    assert not lo <= truth < hi
+    rd = readings()
+    rd["networks"]["C-SPAN"] = {"flips": flips, "landmarks": {k: t + T - truth for k, t in AUDIO.items()}}
+    got = anchor.compute(rd, words(), GOOD)["networks"]["C-SPAN"]
+    assert got["flip_frames"] == 3
+    assert got["clock_at_p0"] - got["clock_half_width_s"] <= truth < got["clock_at_p0"] + got["clock_half_width_s"]
+
+
+def test_youtube_start_and_end_cross_check():
+    clock0 = datetime(2026, 9, 16, 18, 28, 4, 480000, tzinfo=timezone.utc).timestamp()
+    rd = readings()
+    net = network(clock0, 0.0, 30.0, ("2:31 PM ET", "2:33 PM ET"))
+    rd["networks"]["C-SPAN"] = {"flips": net["flips"], "landmarks": net["landmarks"]}
+    meta = {"r6tix5NqUK4": {"length_s": 1956, "live": {"actualStartTime": "2026-09-16T18:28:21Z",
+                                                        "actualEndTime": "2026-09-16T19:00:42Z"}}}
+    r = anchor.compute(rd, words(), GOOD, meta)
+    yc, c0 = r["youtube_cross_check"], r["networks"]["C-SPAN"]["clock_at_p0"]
+    s = datetime(2026, 9, 16, 18, 28, 21, tzinfo=timezone.utc).timestamp()
+    e = datetime(2026, 9, 16, 19, 0, 42, tzinfo=timezone.utc).timestamp() - 1956
+    assert (yc["S_utc"], yc["E_utc_range"]) == ("2026-09-16T18:28:21.000Z", ["2026-09-16T18:28:06.000Z", "2026-09-16T18:28:07.000Z"])
+    assert yc["clock_minus_S_s"] == round(c0 - s, 3) and yc["clock_minus_E_s_range"] == [round(c0 - e - 1, 3), round(c0 - e, 3)]
+    assert r["gate"]["youtube_cross_check_recorded"]
+
+
+def test_unknown_dates_say_what_to_add():
+    with pytest.raises(ValueError, match="anchor.SOURCES"):
+        anchor.compute(readings(), words(), GOOD, date="2026-10-28")
 
 
 def test_anchor_never_imports_market_data():
@@ -118,15 +276,7 @@ def test_template_lists_the_three_clock_networks():
     t = anchor.template()
     assert list(t["networks"]) == ["C-SPAN", "CNBC", "FOX Business"]
     assert all(n["flips"] == [] and n["landmarks"] == {} for n in t["networks"].values())
-
-
-def test_a_pasted_reader_block_keeps_the_networks_frame_rate():
-    rd = readings()
-    real = anchor.template()["networks"]
-    rd["networks"] = {name: {k: net[k] for k in ("flips", "landmarks")}  # what tools/reader.html writes
-                      for name, net in zip(real, rd["networks"].values())}
-    r = anchor.compute(rd, words())
-    assert r["networks"]["CNBC"]["fps"] == 59.94 and r["gate"]["networks"]
+    assert copy.deepcopy(t) == anchor.template()
 
 
 def test_headline_bounds_file_resolves_against_the_transcript():
