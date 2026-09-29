@@ -1,7 +1,7 @@
 # Step 4 readings
 
 About an hour with headphones. You read two kinds of things:
-- **Clock flips:** the first video frame that shows a new minute on a network's on-screen clock.
+- **Clock flips:** the first video frame that shows a new minute on a network's on-screen clock. If the change takes a few frames (a fade or slide), mark the **first frame where any change appears**, even if the new digit isn't fully drawn yet: that frame is nearest the real tick, and `anchor.py` treats the marked frame as when the clock passed :00. Step back until the digit looks exactly like the old minute, then forward one. Do it the same way everywhere, and note a network's fade in `notes`.
 - **Landmark onsets:** the instant each of 5 words starts:
   - "good day" (audio ≈ 13.5 s)
   - "cherry pick" (≈ 519.7 s)
