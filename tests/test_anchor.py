@@ -11,6 +11,7 @@ import pytest
 
 import anchor
 import config
+import fetch
 
 RAW, OUT = config.RAW / config.DATE, config.DERIVED / config.DATE
 T = datetime(2026, 9, 16, 18, 30, 26, tzinfo=timezone.utc).timestamp()  # a made-up air time of audio t = 0
@@ -161,6 +162,34 @@ def test_an_incomplete_network_is_left_out_with_a_reason(damage):
     assert r["usable_networks"] == ["A", "B"] and "unusable" in r["networks"]["C"] and not r["gate"]["networks"]
 
 
+@pytest.mark.parametrize("typo, why", [
+    (lambda c: c["flips"][0].pop("shows"), "missing 'shows'"),
+    (lambda c: c["flips"][0].update(p="abc"), "bad reading"),
+    (lambda c: c["landmarks"].update({"dutifully": "1500.2x"}), "bad reading"),
+    (lambda c: c.pop("fps"), "missing 'fps'"),  # a network SOURCES doesn't know, pasted without its fps
+])
+def test_typos_in_hand_readings_leave_the_network_out_instead_of_crashing(typo, why):
+    rd = readings()
+    typo(rd["networks"]["C"])
+    r = anchor.compute(rd, words(), GOOD)
+    assert why in r["networks"]["C"]["unusable"] and r["usable_networks"] == ["A", "B"]
+
+
+def test_a_position_typed_as_text_is_still_a_number():
+    rd = readings()
+    rd["networks"]["C"]["flips"] = [dict(f, p=str(f["p"])) for f in rd["networks"]["C"]["flips"]]
+    assert anchor.compute(rd, words(), GOOD)["usable_networks"] == ["A", "B", "C"]
+
+
+def test_onsets_not_read_at_quarter_speed_are_reported():
+    rd = readings()
+    rd["networks"]["B"]["landmark_rates"] = {name: 0.25 for name in AUDIO} | {"good day": 1}
+    rd["audio"]["landmark_rates"] = {name: 0.25 for name in AUDIO} | {"dutifully": 0.5}
+    r = anchor.compute(rd, words(), GOOD)
+    assert r["onsets_not_at_quarter_speed"] == {"B": ["good day"], "audio.wav": ["dutifully"]}
+    assert r["gate"]["networks"] and all(r["gate"][k] for k in ("no_cuts", "networks_agree"))  # reported, not gated
+
+
 def test_missing_audio_readings_fall_back_to_whisper_and_fail_the_gate():
     rd = readings()
     rd["audio"]["landmarks"].pop("cherry pick")
@@ -258,6 +287,34 @@ def test_youtube_start_and_end_cross_check():
     assert (yc["S_utc"], yc["E_utc_range"]) == ("2026-09-16T18:28:21.000Z", ["2026-09-16T18:28:06.000Z", "2026-09-16T18:28:07.000Z"])
     assert yc["clock_minus_S_s"] == round(c0 - s, 3) and yc["clock_minus_E_s_range"] == [round(c0 - e - 1, 3), round(c0 - e, 3)]
     assert r["gate"]["youtube_cross_check_recorded"]
+    for meta in ({}, {"r6tix5NqUK4": {"length_s": 1956, "live": None}}):  # no entry, or not a live video
+        r = anchor.compute(rd, words(), GOOD, meta)
+        assert "youtube_cross_check" not in r and not r["gate"]["youtube_cross_check_recorded"]
+
+
+def test_build_writes_anchor_json_and_logs_readings_only_when_they_change(tmp_path, monkeypatch):
+    for mod, attr in ((config, "RAW"), (config, "DERIVED"), (fetch, "RAW")):
+        monkeypatch.setattr(mod, attr, tmp_path / attr.lower())
+    raw, out = fetch.raw_dir(config.DATE), config.derived_dir(config.DATE)
+    words().to_parquet(out / "official_words.parquet", index=False)
+    src = anchor.SOURCES[config.DATE]["networks"]
+    nets = {name: network(T - 150.1 - 1000 * d, d, cfg["fps"]) for (name, cfg), d in zip(src.items(), (-0.2, 0.0, 0.3))}
+    rd = {"audio": {"landmarks": dict(AUDIO)}, "networks": {k: {"flips": v["flips"], "landmarks": v["landmarks"]}
+                                                            for k, v in nets.items()}}
+    path = raw / "anchor_readings.json"
+    path.write_text(json.dumps(rd))
+    r = anchor.build()  # no headline_bounds.json and no saved API result here
+    saved = json.loads((out / "anchor.json").read_text())
+    assert saved["air_t0"] == r["air_t0"] and saved["inputs"]["headline_bounds"] is None
+    assert saved["inputs"]["anchor_readings"] == fetch.sha256(path)
+    assert not r["gate"]["x_headlines_hold"] and not r["gate"]["youtube_cross_check_recorded"] and r["gate"]["networks"]
+    manifest = (raw / "MANIFEST.json").read_bytes()
+    assert json.loads(manifest)["anchor_readings.json"]["sha256"] == fetch.sha256(path)
+    anchor.build()
+    assert (raw / "MANIFEST.json").read_bytes() == manifest  # unchanged readings: MANIFEST untouched
+    path.write_text(json.dumps(rd | {"notes": "re-read cherry pick"}))
+    anchor.build()
+    assert json.loads((raw / "MANIFEST.json").read_text())["anchor_readings.json"]["sha256"] == fetch.sha256(path)
 
 
 def test_unknown_dates_say_what_to_add():
@@ -298,7 +355,7 @@ def test_gate4():
     path = RAW / "anchor_readings.json"
     if not path.exists() or not any(n["flips"] for n in json.loads(path.read_text())["networks"].values()):
         pytest.skip("Step 4 readings not made yet (tools/READING.md)")
-    r = anchor.build()
+    r = anchor.compute(*anchor.load_inputs())  # read-only: a test run must not rewrite MANIFEST.json or anchor.json
     print("\n" + json.dumps({k: r.get(k) for k in ("air_t0_utc", "uncertainty_s", "network_spread_s",
                                                    "room_t0_window_utc", "youtube_cross_check")}, indent=1))
     assert all(r["gate"].values()), r["gate"]

@@ -126,8 +126,9 @@ function onTask() {
 
 function status(msg, ok = true) { $("status").textContent = msg; $("status").className = ok ? "ok" : "bad"; }
 
+let loadSeq = 0;  // only the latest Load may finish: a failed load's leftover listener must not run later
 function loadClip() {
-  const source = $("source").value, s = SOURCES[source], task = selectedTask();
+  const source = $("source").value, s = SOURCES[source], task = selectedTask(), seq = ++loadSeq;
   loaded = null; mediaTime = null; lastMedia = null; minFrame = null; show();
   let clipStart = 0;
   if (s.local) {
@@ -141,6 +142,7 @@ function loadClip() {
   }
   status(`Loading ${source} …`);
   const ready = () => {
+    if (seq !== loadSeq) return;
     if (s.local) v.currentTime = +$("start").value;
     v.defaultPlaybackRate = rate; v.playbackRate = rate;  // a new src resets the speed; keep the one chosen
     loaded = { source, task, clipStart };
@@ -214,11 +216,13 @@ function mark(kind) {
 }
 
 function render() {
-  const out = { audio: { landmarks: {} }, networks: {} };
-  for (const m of marks) {  // later marks replace earlier ones for the same flip minute or landmark
-    if (m.source === "audio.wav") { out.audio.landmarks[m.name] = m.p; continue; }
-    const n = out.networks[m.source] ??= { flips: [], landmarks: {} };
-    if (m.kind === "flip") n.flips.push({ p: m.p, shows: m.shows }); else n.landmarks[m.name] = m.p;
+  // later marks replace earlier ones for the same flip minute or landmark; each onset's speed goes along, so
+  // anchor.py can report any not read at the method's 0.25x
+  const out = { audio: { landmarks: {}, landmark_rates: {} }, networks: {} };
+  for (const m of marks) {
+    const n = m.source === "audio.wav" ? out.audio : (out.networks[m.source] ??= { flips: [], landmarks: {}, landmark_rates: {} });
+    if (m.kind === "flip") n.flips.push({ p: m.p, shows: m.shows });
+    else { n.landmarks[m.name] = m.p; n.landmark_rates[m.name] = m.rate ?? null; }
   }
   $("out").value = JSON.stringify(out, null, 2);
 }
@@ -233,6 +237,8 @@ document.querySelectorAll("[data-rate]").forEach(b => b.onclick = () => { rate =
 $("copy").onclick = () => navigator.clipboard.writeText($("out").value).then(() => status("Copied."));
 $("undo").onclick = () => { marks.pop(); save(); };
 $("clear").onclick = () => { if (confirm("Clear every mark?")) { marks = []; save(); } };
+// a clicked button keeps focus, and Space on it would click it again: give focus back to the page
+document.querySelectorAll("button").forEach(b => b.addEventListener("click", () => b.blur()));
 document.addEventListener("keydown", e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;  // Ctrl+F, Ctrl+L etc. are the browser's, never a reading
   const t = e.target;

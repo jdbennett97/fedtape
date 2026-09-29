@@ -78,7 +78,7 @@ def clock_offset(flips, fps, flip_frames=2, resolution=0.01, date=config.DATE):
     (a cut, a skipped frame or a drifting clock)."""
     if not flips:
         raise ValueError("no clock flips")
-    lows = [minute_utc(f["shows"], date).timestamp() - f["p"] - resolution / 2 for f in flips]
+    lows = [minute_utc(f["shows"], date).timestamp() - float(f["p"]) - resolution / 2 for f in flips]
     lo, hi = max(lows), min(low + flip_frames / fps + resolution for low in lows)
     if lo >= hi:
         raise ValueError(f"clock flips disagree by {lo - hi:.3f} s beyond {flip_frames} frames: a cut or a drifting clock")
@@ -107,32 +107,50 @@ def et(t):
     return datetime.fromtimestamp(t, config.ET).isoformat(timespec="milliseconds")
 
 
+def off_speed(rates):
+    """Onsets read at a speed other than the method's 0.25x (tools/reader.html records each onset's speed)."""
+    return sorted(name for name, rate in rates.items() if rate != 0.25)
+
+
 def audio_landmarks(readings, words, landmarks):
     """Landmark onsets in audio.wav: the user's readings, else Whisper's word starts (flagged)."""
-    read = readings.get("audio", {}).get("landmarks", {})
+    audio = readings.get("audio", {})
+    read, rates = audio.get("landmarks", {}), audio.get("landmark_rates", {})
     out = {}
     for name in landmarks:
         t, n = phrase_start(words, name)
         if n != 1:
             raise ValueError(f"landmark {name!r} occurs {n} times in the transcript")
-        out[name] = {"p": float(read[name]), "from": "reading"} if name in read else {"p": t, "from": "whisper"}
+        if name in read:
+            try:
+                out[name] = {"p": float(read[name]), "from": "reading", "rate": rates.get(name)}
+            except (TypeError, ValueError):
+                raise ValueError(f"audio.wav reading for {name!r} is not a number: {read[name]!r}") from None
+        else:
+            out[name] = {"p": t, "from": "whisper"}
     return out
 
 
 def network_anchor(net, audio, date=config.DATE):
     """One network: its readings, its clock offset, and t0 (air time of audio t = 0) from each landmark.
-    A network that can't be used says why under "unusable" instead of raising."""
+    A network that can't be used says why under "unusable" instead of raising, including for typos in hand
+    readings (a missing key, a position typed as text, no fps for a network SOURCES doesn't know)."""
     out = {k: net.get(k) for k in ("recording", "fps", "flip_frames", "resolution")}
-    out |= {"flips": net.get("flips", []), "landmarks": net.get("landmarks", {})}
+    out |= {"flips": net.get("flips", []), "landmarks": net.get("landmarks", {}),
+            "landmark_rates": net.get("landmark_rates", {})}
     try:
         minutes = {minute_utc(f["shows"], date) for f in out["flips"]}
         if len(minutes) < MIN_FLIPS:
             raise ValueError(f"{len(minutes)} distinct clock minutes read; need {MIN_FLIPS}")
         lo, hi = clock_offset(out["flips"], net["fps"], net.get("flip_frames", 2), net.get("resolution", 0.01), date)
-    except ValueError as e:
-        return out | {"unusable": str(e)}
-    offset = (lo + hi) / 2
-    t0 = {k: offset + float(p) - audio[k]["p"] for k, p in out["landmarks"].items() if k in audio}
+        offset = (lo + hi) / 2
+        t0 = {k: offset + float(p) - audio[k]["p"] for k, p in out["landmarks"].items() if k in audio}
+    except KeyError as e:
+        return out | {"unusable": f"reading is missing {e}"}
+    except (TypeError, AttributeError, ValueError) as e:
+        return out | {"unusable": f"bad reading: {e}"}
+    if off_speed(out["landmark_rates"]):
+        out["onsets_not_at_quarter_speed"] = off_speed(out["landmark_rates"])
     vals = list(t0.values())
     out |= {"distinct_minutes": len(minutes), "clock_at_p0_utc": iso(offset), "clock_at_p0": offset,
             "clock_half_width_s": (hi - lo) / 2, "landmark_t0_utc": {k: iso(v) for k, v in t0.items()},
@@ -166,8 +184,11 @@ def headline_check(bounds, words, room_lo, air_t0):
 
 def youtube_cross_check(offset, video, meta):
     """C-SPAN's clock offset against YouTube's start-based (S) and end-based (E) p = 0 estimates. The API's length
-    is whole seconds, rounded up (1956 s for a 1955.02 s video), so E is a 1 s range."""
-    live = meta[video]["live"]
+    is whole seconds, rounded up (1956 s for a 1955.02 s video), so E is a 1 s range. None if the saved API
+    result has no live timestamps for the video (the gate then reports the cross-check as missing)."""
+    live = (meta.get(video) or {}).get("live") or {}
+    if "actualStartTime" not in live or "actualEndTime" not in live:
+        return None
     s = datetime.fromisoformat(live["actualStartTime"].replace("Z", "+00:00")).timestamp()
     e = datetime.fromisoformat(live["actualEndTime"].replace("Z", "+00:00")).timestamp() - meta[video]["length_s"]
     return {"video": video, "S_utc": iso(s), "E_utc_range": [iso(e), iso(e + 1)],
@@ -208,8 +229,15 @@ def compute(readings, words, bounds=(), youtube=None, date=config.DATE):
                "room_delay_assumed_s": list(ROOM_DELAY_S),
                "good_day_air_utc": iso(good_day), "good_day_air_et": et(good_day), "headline_bounds": heads}
     cspan = next((v for v in usable.values() if (v["recording"] or "").startswith("youtube:")), None)
-    if cspan and youtube:
-        result["youtube_cross_check"] = youtube_cross_check(cspan["clock_at_p0"], cspan["recording"][8:], youtube)
+    check = youtube_cross_check(cspan["clock_at_p0"], cspan["recording"][8:], youtube) if cspan and youtube else None
+    if check:
+        result["youtube_cross_check"] = check
+    slow = {name: v["onsets_not_at_quarter_speed"] for name, v in nets.items() if "onsets_not_at_quarter_speed" in v}
+    audio_slow = off_speed({k: a["rate"] for k, a in audio.items() if a.get("rate") is not None})
+    if audio_slow:
+        slow["audio.wav"] = audio_slow
+    if slow:
+        result["onsets_not_at_quarter_speed"] = slow  # reported, not gated: C-SPAN's hand readings carry no speed
     lo_et = datetime.fromisoformat(date).replace(hour=14, minute=30, tzinfo=config.ET).timestamp()
     result["gate"] = {
         "networks": len(usable) >= MIN_NETWORKS,
@@ -230,23 +258,38 @@ def template(date=config.DATE):
     return {"read_by": "", "read_utc": "", "notes": "", "audio": {"landmarks": {}}, "networks": nets}
 
 
+def input_paths(date=config.DATE):
+    raw, out = config.RAW / date, config.DERIVED / date
+    return {"anchor_readings": raw / "anchor_readings.json", "official_words": out / "official_words.parquet",
+            "headline_bounds": raw / "headline_bounds.json", "youtube_start_test": raw / "youtube_start_test.json"}
+
+
+def load_inputs(date=config.DATE):
+    """(readings, official words, headline bounds, saved YouTube API result) for compute(); reads, never writes.
+    A missing bounds file gives no bounds (the X gate then fails); a missing API result skips the S/E check."""
+    p = input_paths(date)
+    bounds = json.loads(p["headline_bounds"].read_text())["bounds"] if p["headline_bounds"].exists() else []
+    youtube = json.loads(p["youtube_start_test"].read_text()) if p["youtube_start_test"].exists() else None
+    return json.loads(p["anchor_readings"].read_text()), pd.read_parquet(p["official_words"]), bounds, youtube
+
+
+def log_readings(date=config.DATE):
+    """Log the hand readings in MANIFEST.json, but only when they changed, so unchanged reruns leave it alone."""
+    path = input_paths(date)["anchor_readings"]
+    sha = fetch.sha256(path)
+    manifest = path.with_name("MANIFEST.json")
+    logged = json.loads(manifest.read_text()).get(path.name, {}) if manifest.exists() else {}
+    if logged.get("sha256") != sha:
+        fetch.record(date, path.name, sha256=sha, bytes=path.stat().st_size,
+                     source="hand readings (tools/READING.md); re-logged when they change",
+                     fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+
 def build(date=config.DATE):
-    raw, out = config.RAW / date, config.derived_dir(date)
-    path = raw / "anchor_readings.json"
-    readings = json.loads(path.read_text())
-    words = pd.read_parquet(out / "official_words.parquet")
-    bounds_path, yt_path = raw / "headline_bounds.json", raw / "youtube_start_test.json"
-    bounds = json.loads(bounds_path.read_text())["bounds"] if bounds_path.exists() else []
-    youtube = json.loads(yt_path.read_text()) if yt_path.exists() else None
-    result = compute(readings, words, bounds, youtube, date)
-    # hand readings change as they're made: log the version this anchor used
-    fetch.record(date, path.name, sha256=fetch.sha256(path), bytes=path.stat().st_size,
-                 source="hand readings (tools/READING.md); re-logged each time anchor.py runs",
-                 fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    result["inputs"] = {name: fetch.sha256(p) if p.exists() else None for name, p in
-                        (("anchor_readings", path), ("official_words", out / "official_words.parquet"),
-                         ("headline_bounds", bounds_path), ("youtube_start_test", yt_path))}
-    fetch.write_atomic(out / "anchor.json", json.dumps(result, indent=2, allow_nan=False) + "\n")
+    result = compute(*load_inputs(date), date=date)
+    log_readings(date)  # hand readings change as they're made: log the version this anchor used
+    result["inputs"] = {name: fetch.sha256(p) if p.exists() else None for name, p in input_paths(date).items()}
+    fetch.write_atomic(config.derived_dir(date) / "anchor.json", json.dumps(result, indent=2, allow_nan=False) + "\n")
     return result
 
 
@@ -268,6 +311,8 @@ def main(argv=None):
     for name, v in r["networks"].items():
         if "unusable" in v:
             print(f"{name}: not used ({v['unusable']})")
+    for name, words_ in r.get("onsets_not_at_quarter_speed", {}).items():
+        print(f"{name}: onsets not read at 0.25x: {', '.join(words_)}")
     print(json.dumps({k: r.get(k) for k in ("air_t0_utc", "uncertainty_s", "network_spread_s", "room_t0_window_utc",
                                             "good_day_air_et", "gate")}, indent=2))
 
