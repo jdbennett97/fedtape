@@ -17,3 +17,6 @@ data/raw/**
 !data/raw/*/MANIFEST.json
 !data/raw/*/FOMCpresconf*.pdf
 data/derived/
+
+# local Claude Code app config (dev server for tools/reader.html)
+.claude/

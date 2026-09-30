@@ -17,7 +17,8 @@ import fetch
 
 DATE = config.DATE
 PRESSER_SCHEDULED = config.PRESSER_ET  # built from New York time, never typed in as UTC
-# id: (network, actualStartTime, actualEndTime, length_s), read from the watch pages on 2026-09-24 (plan Step 4)
+# id: (network, actualStartTime, actualEndTime, length_s), read from the watch pages on 2026-09-24 by hand
+# (Step 4 now anchors on on-screen clocks; these VODs remain Gate 0's check and C-SPAN's S/E cross-check)
 ANCHORS = {
     "r6tix5NqUK4": ("C-SPAN", "2026-09-16T18:28:21Z", "2026-09-16T19:00:42Z", 1955),
     "Nkmrr7P5gW4": ("CNBC", "2026-09-16T18:26:27Z", "2026-09-16T19:00:35Z", 2065),
