@@ -90,33 +90,44 @@ def clock_offset(flips, fps, flip_frames=2, resolution=0.01, date=config.DATE):
 
 
 def clock_segments(flips, fps, flip_frames=2, resolution=0.01, date=config.DATE):
-    """Split a recording's flips, in position order, into runs whose intervals all intersect. A recording that
-    jumps (the capture drops or repeats a stretch, moving picture and sound together) gets one clock offset per run;
-    each landmark then uses its nearest run (nearest()). A jump between a landmark and its nearest flip still shows
-    up as landmark spread (the no-cuts check). Seen on Sep 16: CNBC's Archive recording jumped 0.54 s at ~2:56-2:59.
-    -> [{"flips", "minutes", "p_from", "p_to", "clock_at_p0", "clock_half_width_s"}]"""
-    runs, cur = [], []
+    """Split a recording's flips, in position order, into runs whose intervals all intersect.
+
+    A recording that jumps (the capture drops or repeats a stretch, moving picture and sound together) gets one clock
+    offset per run; seen on Sep 16, when CNBC's Archive recording jumped 0.54 s between its 2:55 and 2:59 flips. A run
+    is *confirmed* when it has at least MIN_FLIPS distinct minutes: only confirmed runs anchor landmarks, so a jump
+    needs two flips after it, and a single misread flip is reported as unconfirmed instead of being taken for a jump.
+    Runs that agree are merged even when an unconfirmed flip sits between them, so one misread flip never shows up
+    as two opposite jumps.
+    -> [{"flips", "minutes", "confirmed", "p_from", "p_to", "ps", "clock_at_p0", "clock_half_width_s"}] by position"""
+    def agree(fs):
+        try:
+            clock_offset(fs, fps, flip_frames, resolution, date)
+            return True
+        except ValueError:
+            return False
+
+    runs = []
     for f in sorted(flips, key=lambda f: float(f["p"])):
-        if cur:
-            try:
-                clock_offset(cur + [f], fps, flip_frames, resolution, date)
-            except ValueError:
-                runs.append(cur)
-                cur = []
-        cur.append(f)
-    runs.append(cur)
+        # join the latest run it agrees with (not only the last one), so a lone misread flip can't split a run
+        home = next((run for run in reversed(runs) if agree(run + [f])), None)
+        if home is None:
+            runs.append([f])
+        else:
+            home.append(f)
     out = []
     for run in runs:
         lo, hi = clock_offset(run, fps, flip_frames, resolution, date)
-        ps = [float(f["p"]) for f in run]
-        out.append({"flips": len(run), "minutes": len({minute_utc(f["shows"], date) for f in run}),
-                    "p_from": min(ps), "p_to": max(ps), "clock_at_p0": (lo + hi) / 2, "clock_half_width_s": (hi - lo) / 2})
-    return out
+        ps = sorted(float(f["p"]) for f in run)
+        minutes = len({minute_utc(f["shows"], date) for f in run})
+        out.append({"flips": len(run), "minutes": minutes, "confirmed": minutes >= MIN_FLIPS, "p_from": ps[0],
+                    "p_to": ps[-1], "ps": ps, "clock_at_p0": (lo + hi) / 2, "clock_half_width_s": (hi - lo) / 2})
+    return sorted(out, key=lambda s: s["p_from"])
 
 
 def nearest(segments, p):
-    """The run of flips closest to position p (0 if p lies inside it); ties go to the earlier run."""
-    return min(segments, key=lambda s: max(s["p_from"] - p, 0.0, p - s["p_to"]))
+    """The confirmed run holding the flip nearest position p (by that flip, not by the run's span, so interleaved
+    runs are told apart); ties go to the earlier run."""
+    return min((s for s in segments if s["confirmed"]), key=lambda s: min(abs(q - p) for q in s["ps"]))
 
 
 def phrase_start(words, phrase):
@@ -176,14 +187,14 @@ def network_anchor(net, audio, date=config.DATE):
         [float(f["p"]) for f in out["flips"]] + [float(p) for p in out["landmarks"].values()]
     except KeyError as e:
         return out | {"unusable": f"reading is missing {e}"}
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, AttributeError) as e:  # AttributeError: e.g. landmarks pasted as a list
         return out | {"unusable": f"bad reading: {e}"}
     try:
         minutes = {minute_utc(f["shows"], date) for f in out["flips"]}
         if len(minutes) < MIN_FLIPS:
             raise ValueError(f"{len(minutes)} distinct clock minutes read; need {MIN_FLIPS}")
         segs = clock_segments(out["flips"], net["fps"], net.get("flip_frames", 2), net.get("resolution", 0.01), date)
-        if max(s["minutes"] for s in segs) < MIN_FLIPS:
+        if not any(s["confirmed"] for s in segs):
             raise ValueError(f"no {MIN_FLIPS} flips agree: a cut or a drifting clock between every pair")
         t0 = {k: nearest(segs, float(p))["clock_at_p0"] + float(p) - audio[k]["p"]
               for k, p in out["landmarks"].items() if k in audio}
@@ -196,11 +207,16 @@ def network_anchor(net, audio, date=config.DATE):
     if off_speed(out["landmark_rates"]):
         out["onsets_not_at_quarter_speed"] = off_speed(out["landmark_rates"])
     vals = list(t0.values())
-    main = max(segs, key=lambda s: s["minutes"])  # the network's clock: its longest agreeing run of flips
+    confirmed = [s for s in segs if s["confirmed"]]
+    main = max(confirmed, key=lambda s: s["minutes"])  # the network's clock: its longest agreeing run of flips
     out |= {"distinct_minutes": len(minutes), "clock_at_p0_utc": iso(main["clock_at_p0"]), "clock_at_p0": main["clock_at_p0"],
-            "clock_half_width_s": max(s["clock_half_width_s"] for s in segs),
+            "clock_half_width_s": max(s["clock_half_width_s"] for s in confirmed),
             "segments": [s | {"clock_at_p0_utc": iso(s["clock_at_p0"])} for s in segs],
-            "jumps_s": [round(b["clock_at_p0"] - a["clock_at_p0"], 3) for a, b in zip(segs, segs[1:])],
+            # between consecutive confirmed runs: the later run's clock(p = 0) minus the earlier one's. Negative means
+            # the recording's content moved later in file time (the capture repeated or stalled), positive earlier.
+            "jumps_s": [round(b["clock_at_p0"] - a["clock_at_p0"], 3) for a, b in zip(confirmed, confirmed[1:])],
+            # flips in no confirmed run: a misread, or a jump with only one flip after it (read another to confirm)
+            "unconfirmed_flips": [f for s in segs if not s["confirmed"] for f in out["flips"] if float(f["p"]) in s["ps"]],
             "landmark_t0_utc": {k: iso(v) for k, v in t0.items()},
             "landmark_t0": t0, "t0": statistics.median(vals) if vals else None,
             "landmark_spread_s": (max(vals) - min(vals)) if len(vals) > 1 else 0.0}
@@ -361,6 +377,10 @@ def main(argv=None):
             print(f"{name}: not used ({v['unusable']})")
     for name, words_ in r.get("onsets_not_at_quarter_speed", {}).items():
         print(f"{name}: onsets not read at 0.25x: {', '.join(words_)}")
+    for name, v in r["networks"].items():
+        for f in v.get("unconfirmed_flips", []):
+            print(f"{name}: flip {f['shows']} at {f['p']} agrees with no other flip: a misread, or a jump in the "
+                  "recording; read the next minute's flip to confirm a jump")
     print(json.dumps({k: r.get(k) for k in ("air_t0_utc", "uncertainty_s", "network_spread_s", "room_t0_window_utc",
                                             "good_day_air_et", "gate")}, indent=2))
 

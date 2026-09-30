@@ -138,25 +138,68 @@ def test_networks_must_agree_within_1_5_s(shift, agree):
     assert anchor.compute(rd, words(), GOOD)["gate"]["networks_agree"] is agree
 
 
-def test_a_recording_that_jumps_gets_one_clock_per_stretch():
+def flips_for(minutes, clock_at_p0, fps, shift=0.0):
+    """First frames past each minute for a clock reading clock_at_p0 at p = 0, all moved by `shift` (a jump)."""
+    return [{"p": math.ceil((anchor.minute_utc(m).timestamp() - clock_at_p0) * fps) / fps + shift, "shows": m}
+            for m in minutes]
+
+
+def test_a_recording_that_jumps_gets_one_clock_per_stretch_once_two_flips_confirm_it():
     """CNBC on Sep 16: the Archive recording jumped 0.54 s between the 2:55 and 2:59 flips (picture and sound)."""
     rd = readings()
     b = rd["networks"]["B"]
-    fps, jump = b["fps"], 0.54
-    b["flips"] = network(T - 1900.3, 0.0, fps, ("2:31 PM ET", "2:45 PM ET", "2:55 PM ET"))["flips"]
-    m = anchor.minute_utc("2:59 PM ET").timestamp()
-    b["flips"].append({"p": math.ceil((m - (T - 1900.3)) * fps) / fps + jump, "shows": "2:59 PM ET"})
-    b["landmarks"]["benefits of it"] += jump  # the last landmark is after the jump, like its nearest flip
+    fps, jump, c0 = b["fps"], 0.54, T - 1900.3
+    b["flips"] = flips_for(("2:31 PM ET", "2:45 PM ET", "2:55 PM ET"), c0, fps) + flips_for(("2:59 PM ET",), c0, fps, jump)
+    b["landmarks"]["benefits of it"] += jump  # the last landmark is after the jump, like the 2:59 flip
     with pytest.raises(ValueError):  # one clock for the whole recording can't fit these flips
         anchor.clock_offset(b["flips"], fps)
+    got = anchor.compute(rd, words(), GOOD)["networks"]["B"]  # one flip after the jump: not enough to trust it
+    assert got["unconfirmed_flips"] == b["flips"][3:] and got["jumps_s"] == [] and got["landmark_spread_s"] > 0.5
+    b["flips"] += flips_for(("3:00 PM ET",), c0, fps, jump)  # a second flip confirms the jump
     clean = anchor.compute(readings(), words(), GOOD)["networks"]["B"]
     got = anchor.compute(rd, words(), GOOD)["networks"]["B"]
     assert "unusable" not in got and got["t0"] == pytest.approx(clean["t0"], abs=0.02)
-    assert [s["flips"] for s in got["segments"]] == [3, 1] and got["jumps_s"][0] == pytest.approx(-jump, abs=0.03)
+    assert [(s["flips"], s["confirmed"]) for s in got["segments"]] == [(3, True), (2, True)]
+    assert got["jumps_s"][0] == pytest.approx(-jump, abs=0.03) and got["unconfirmed_flips"] == []
     assert got["clock_at_p0"] == got["segments"][0]["clock_at_p0"]  # the network's clock is its longest agreeing run
     assert got["landmark_spread_s"] < 0.05
-    b["landmarks"]["dutifully"] += jump  # a landmark on the wrong side of a jump still shows as a cut
+    b["landmarks"]["dutifully"] += jump  # a landmark on the wrong side of a jump over 0.5 s still shows as a cut
     assert anchor.compute(rd, words(), GOOD)["networks"]["B"]["landmark_spread_s"] > 0.5
+
+
+def test_one_misread_flip_is_an_outlier_not_a_jump():
+    """2:45 marked 0.25 s late between agreeing flips: before the two-flip rule, this passed for a pair of jumps
+    and moved the landmark nearest it by 0.24 s without failing any gate."""
+    rd = readings()
+    b = rd["networks"]["B"]
+    c0 = T - 1900.3
+    b["flips"] = (flips_for(("2:31 PM ET", "2:40 PM ET"), c0, b["fps"]) + flips_for(("2:45 PM ET",), c0, b["fps"], 0.25)
+                  + flips_for(("2:50 PM ET", "2:55 PM ET"), c0, b["fps"]))
+    got = anchor.compute(rd, words(), GOOD)["networks"]["B"]
+    assert [(s["flips"], s["confirmed"]) for s in got["segments"]] == [(4, True), (1, False)]
+    assert got["jumps_s"] == [] and [f["shows"] for f in got["unconfirmed_flips"]] == ["2:45 PM ET"]
+    assert got["t0"] == pytest.approx(anchor.compute(readings(), words(), GOOD)["networks"]["B"]["t0"], abs=0.02)
+
+
+def test_landmarks_use_the_run_whose_flip_is_nearest_even_when_runs_interleave():
+    """A recording that jumps and later jumps back: the middle stretch has its own clock."""
+    rd = readings()
+    b = rd["networks"]["B"]
+    c0, jump = T - 1900.3, 0.8
+    b["flips"] = (flips_for(("2:31 PM ET", "2:40 PM ET"), c0, b["fps"]) + flips_for(("2:44 PM ET", "2:47 PM ET"), c0, b["fps"], jump)
+                  + flips_for(("2:52 PM ET", "2:55 PM ET"), c0, b["fps"]))
+    at = {k: T - c0 + t for k, t in AUDIO.items()}  # where each landmark sits in this recording
+    assert anchor.minute_utc("2:44 PM ET").timestamp() - c0 < at["academically"] < anchor.minute_utc("2:47 PM ET").timestamp() - c0
+    b["landmarks"]["academically"] += jump  # said during the jumped stretch
+    got = anchor.compute(rd, words(), GOOD)["networks"]["B"]
+    assert [(s["flips"], s["confirmed"]) for s in got["segments"]] == [(4, True), (2, True)]
+    assert got["landmark_spread_s"] < 0.05
+
+
+def test_landmarks_pasted_as_a_list_leave_the_network_out():
+    rd = readings()
+    rd["networks"]["C"]["landmarks"] = ["good day", 1875.0]
+    assert "bad reading" in anchor.compute(rd, words(), GOOD)["networks"]["C"]["unusable"]
 
 
 def test_flips_that_never_agree_leave_the_network_out():
