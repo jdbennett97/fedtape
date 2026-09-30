@@ -14,8 +14,8 @@ Read each onset the same way everywhere: play at 0.25×, stop where the word beg
 | What | Where | Readings |
 |---|---|---|
 | audio.wav | `tools/reader.html` | 5 onsets |
-| CNBC (Internet Archive) | `tools/reader.html` | 3 flips + 5 onsets |
-| FOX Business (Internet Archive) | `tools/reader.html` | 3 flips + 5 onsets |
+| CNBC (Internet Archive) | `tools/reader.html` | 4 flips + 5 onsets |
+| FOX Business (Internet Archive) | `tools/reader.html` | 4 flips + 5 onsets |
 | C-SPAN (YouTube) | the YouTube player, by hand | 3 flips + 5 onsets |
 
 ## Start the reader
@@ -36,7 +36,7 @@ Then open <http://localhost:8765/reader.html>. Archive clips are streamed from a
    - Step with `←`/`→`, then press `L`.
 
 ## 2. CNBC and FOX Business (reader)
-- **Flips.** For each "flip to 2:31 / 2:45 / 2:55 PM" task:
+- **Flips.** For each "flip to 2:31 / 2:45 / 2:55 / 2:59 PM" task (2:59 checks the recording near the last landmark):
   1. **Load**, then step with `→` until the clock shows the new minute.
   2. Type what it shows in **Clock shows**, with its zone, for example `2:31 PM ET`, then press `Enter`.
      - CNBC's clock rotates Eastern / Central / Pacific. Type the zone it shows, for example `1:31 PM CT`.

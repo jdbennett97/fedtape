@@ -12,10 +12,10 @@
     "source": "https://www.federalreserve.gov/mediacenter/files/FOMCpresconf20260916.pdf"
   },
   "anchor_readings.json": {
-    "bytes": 519,
-    "fetched_utc": "2026-09-29T05:52:37+00:00",
-    "sha256": "5334d316c033fdf8842074ee85c8db3a0a7d0858228b0ea467483022daa13cfe",
-    "source": "hand readings template"
+    "bytes": 3574,
+    "fetched_utc": "2026-09-30T02:40:22+00:00",
+    "sha256": "6d2c12e0d816d73bc3eef5f459e2060e0acd0a8bde6c02025b9461888bfc5a9d",
+    "source": "hand readings (tools/READING.md); re-logged when they change"
   },
   "audio.clock.csv": {
     "bytes": 2450110,

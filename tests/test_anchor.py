@@ -131,11 +131,40 @@ def test_one_misread_landmark_leaves_the_median_and_shows_in_the_spread():
     assert r["gate"]["no_cuts"]
 
 
-@pytest.mark.parametrize("shift, agree", [(0.6, False), (0.4, True)])  # C's delay 0.3 -> 0.9 / 0.7: spread 1.1 / 0.9 s
-def test_networks_must_agree_within_1_s(shift, agree):
+@pytest.mark.parametrize("shift, agree", [(1.1, False), (0.9, True)])  # C's delay 0.3 -> 1.4 / 1.2: spread 1.6 / 1.4 s
+def test_networks_must_agree_within_1_5_s(shift, agree):
     rd = readings()
     rd["networks"]["C"]["landmarks"] = {k: p + shift for k, p in rd["networks"]["C"]["landmarks"].items()}
     assert anchor.compute(rd, words(), GOOD)["gate"]["networks_agree"] is agree
+
+
+def test_a_recording_that_jumps_gets_one_clock_per_stretch():
+    """CNBC on Sep 16: the Archive recording jumped 0.54 s between the 2:55 and 2:59 flips (picture and sound)."""
+    rd = readings()
+    b = rd["networks"]["B"]
+    fps, jump = b["fps"], 0.54
+    b["flips"] = network(T - 1900.3, 0.0, fps, ("2:31 PM ET", "2:45 PM ET", "2:55 PM ET"))["flips"]
+    m = anchor.minute_utc("2:59 PM ET").timestamp()
+    b["flips"].append({"p": math.ceil((m - (T - 1900.3)) * fps) / fps + jump, "shows": "2:59 PM ET"})
+    b["landmarks"]["benefits of it"] += jump  # the last landmark is after the jump, like its nearest flip
+    with pytest.raises(ValueError):  # one clock for the whole recording can't fit these flips
+        anchor.clock_offset(b["flips"], fps)
+    clean = anchor.compute(readings(), words(), GOOD)["networks"]["B"]
+    got = anchor.compute(rd, words(), GOOD)["networks"]["B"]
+    assert "unusable" not in got and got["t0"] == pytest.approx(clean["t0"], abs=0.02)
+    assert [s["flips"] for s in got["segments"]] == [3, 1] and got["jumps_s"][0] == pytest.approx(-jump, abs=0.03)
+    assert got["clock_at_p0"] == got["segments"][0]["clock_at_p0"]  # the network's clock is its longest agreeing run
+    assert got["landmark_spread_s"] < 0.05
+    b["landmarks"]["dutifully"] += jump  # a landmark on the wrong side of a jump still shows as a cut
+    assert anchor.compute(rd, words(), GOOD)["networks"]["B"]["landmark_spread_s"] > 0.5
+
+
+def test_flips_that_never_agree_leave_the_network_out():
+    rd = readings()
+    c = rd["networks"]["C"]
+    c["flips"] = [dict(c["flips"][0]), dict(c["flips"][1], p=c["flips"][1]["p"] + 2.0)]  # two runs of one flip each
+    r = anchor.compute(rd, words(), GOOD)
+    assert "no 2 flips agree" in r["networks"]["C"]["unusable"] and r["usable_networks"] == ["A", "B"]
 
 
 def test_a_cut_shows_as_landmark_spread():
@@ -160,6 +189,8 @@ def test_an_incomplete_network_is_left_out_with_a_reason(damage):
         c["flips"][1]["shows"] = "2:45 PM"
     r = anchor.compute(rd, words(), GOOD)
     assert r["usable_networks"] == ["A", "B"] and "unusable" in r["networks"]["C"] and not r["gate"]["networks"]
+    if damage in ("one flip", "same flip twice"):  # counted as distinct minutes, and said so
+        assert "1 distinct clock minutes read" in r["networks"]["C"]["unusable"]
 
 
 @pytest.mark.parametrize("typo, why", [
