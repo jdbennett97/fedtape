@@ -31,6 +31,9 @@ def load(kind, sym):
 
 def test_window_is_built_from_new_york_time():
     assert config.WINDOW_NS == (utc_ns(17, 45), utc_ns(20, 0))  # 1:45 and 4:00 PM EDT
+    assert config.window_ns(config.DATE) == config.WINDOW_NS
+    dec = int(datetime(2026, 12, 9, tzinfo=timezone.utc).timestamp()) * S
+    assert config.window_ns("2026-12-09") == (dec + (18 * 60 + 45) * 60 * S, dec + 21 * 3600 * S)  # EST: UTC-5
     assert config.ns(config.STATEMENT_ET) == utc_ns(18, 0)
     assert config.ns(config.PRESSER_ET) == utc_ns(18, 30)
 
@@ -95,3 +98,6 @@ def test_no_lost_messages_in_window():
     assert stats["seq_gaps"] == 0, "IEX-TP sequence gaps: messages missing from the capture"  # KeyError = old build
     assert stats["duplicate_segments"] == stats["overlapping_segments"] == stats["malformed_segments"] == 0
     assert stats["read_until_utc_ns"] == config.WINDOW_NS[1] + 10 * S  # trade breaks after this are not applied
+    # IEX's feed was really read past the window end, for every symbol at once (the decoder once stopped by the
+    # capture clock, 37 s ahead of IEX's, and silently lost the window's last 37 s)
+    assert stats["last_send_utc_ns"] >= config.WINDOW_NS[1], pd.Timestamp(stats["last_send_utc_ns"], tz="UTC")
