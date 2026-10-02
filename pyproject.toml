@@ -20,3 +20,4 @@ dev = ["pytest"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+main_file = ""  # NiceGUI's User fixture: the tests register app.py's page themselves (it would look for main.py)

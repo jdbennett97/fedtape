@@ -25,10 +25,10 @@ import pandas as pd
 import align
 import bars
 import config
+import fetch
 import instruments
 
 AUDIO_URL = "/media/audio.wav"
-FED_SOURCE = "https://www.federalreserve.gov/monetarypolicy/fomcpresconf20260916.htm"
 IEX_TERMS = "https://www.iex.io/legal/hist-data-terms"
 IEX_LINE = ("Data provided for free by IEX. By accessing or using IEX Historical Data, you agree to the IEX Historical "
             "Data Terms of Use.")
@@ -558,9 +558,14 @@ caused it.</dd></dl>
 is shown</div>{rows}</div></div></details>"""
 
 
-def footer():
+def fed_source(date):
+    """The official transcript, the same URL fetch.py downloads from."""
+    return fetch.FED_TRANSCRIPT.format(ymd=date.replace("-", ""))
+
+
+def footer(date):
     return (f'<div class="ft-foot">Not investment advice. <a href="{IEX_TERMS}" target="_blank" rel="noopener">{IEX_LINE}</a> '
-            f'<a href="{FED_SOURCE}" target="_blank" rel="noopener">Transcript and audio: Board of Governors of the Federal '
+            f'<a href="{fed_source(date)}" target="_blank" rel="noopener">Transcript and audio: Board of Governors of the Federal '
             'Reserve System, public domain.</a> Prices are IEX\'s own best bid and offer, not the national best bid and '
             'offer (NBBO); the two midpoints are equal whenever IEX\'s spread is 1 cent, unless the NBBO is locked or '
             'crossed.</div>')
@@ -575,6 +580,13 @@ def root(date):
     page = ui.element("div").classes("ft-page")
     state = {"turn": None}
     cards, chips, boxes, plots = {}, {}, {}, {}
+
+    def play_here(t):
+        """Seek, then play, in the browser inside the click itself: playback starts in tens of ms, before the server
+        round trip and the redraw of the cards and charts (Gate 6a measured up to 0.83 s through Python), and the user
+        gesture lets play() through. emit() then runs select() for the panels."""
+        return (f"(e) => {{ const a = getHtmlElement({audio.id}); a.currentTime = {t}; "
+                "a.play().catch(() => {}); emit(); }")
     with page:
         with ui.element("div").classes("ft-top"):
             ui.html('<div class="ft-title">fedtape · FOMC press conference, '
@@ -588,8 +600,8 @@ def root(date):
             with ui.element("div").classes("ft-row ft-chips"):
                 ui.html('<span class="ft-sub">Answers:</span>', sanitize=False)
                 for a in m["answers"]:
-                    chips[a["turn"]] = ui.button(a["chip"], on_click=lambda _, t=a["turn"]: select(t, True)).props(
-                        "flat dense no-caps").mark(f"chip-{a['turn']}")
+                    chips[a["turn"]] = ui.button(a["chip"]).props("flat dense no-caps").mark(f"chip-{a['turn']}").on(
+                        "click", lambda _, t=a["turn"]: select(t, True), js_handler=play_here(a["t_start"]))
         with ui.element("div").classes("ft-grid"):
             with ui.element("div").classes("ft-col"):
                 ui.html(explainer(m), sanitize=False)  # read first, then it scrolls away with the transcript
@@ -606,8 +618,9 @@ def root(date):
                         with ui.element("div").classes("answer").mark(f"card-{t.turn}") as card:
                             ui.html(f'<div class="a-head">{a["label"].upper()} · {html.escape(t.speaker)}</div>'
                                     f'<div class="a-meta">{meta}</div>', sanitize=False)
-                            ui.button("Play answer", icon="play_arrow", on_click=lambda _, tt=t.turn: select(tt)).props(
-                                "flat dense no-caps size=sm").mark(f"answer-{t.turn}")
+                            ui.button("Play answer", icon="play_arrow").props("flat dense no-caps size=sm").mark(
+                                f"answer-{t.turn}").on("click", lambda _, tt=t.turn: select(tt),
+                                                       js_handler=play_here(a["t_start"]))
                             ui.html(f'<div class="a-body">{spans}</div>', sanitize=False)
                         cards[t.turn] = card
                     elif t.role == "reporter":
@@ -629,12 +642,11 @@ def root(date):
                         ui.html(f'<div class="ft-cite"><a href="{IEX_TERMS}" target="_blank" rel="noopener">{IEX_LINE}</a>'
                                 '</div>', sanitize=False)
                     ui.html(f'<div class="ft-counts">{html.escape(s["counts"])}</div>', sanitize=False)
-                ui.html(footer(), sanitize=False)
+                ui.html(footer(date), sanitize=False)
 
     def select(turn, from_rail=False):
+        """The panels for one answer (the click's js_handler has already started the audio at its first word)."""
         a = by_turn[turn]
-        audio.seek(a["t_start"])  # first, so playback starts as soon as possible
-        audio.play()
         prev = state["turn"]
         if prev is not None:
             cards[prev].classes(remove="selected")
