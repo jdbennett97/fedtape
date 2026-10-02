@@ -37,8 +37,11 @@ def trades(*rows):
                          "sale_flags": [r[3] for r in full], "trade_id": range(len(full))})
 
 
-def answer(t0_s=0.0, end_s=1000.0):
-    return pd.DataFrame({"turn": [0], "t0_ns": [ns(t0_s)], "end_ns": [ns(end_s)], "first_word_method": ["matched"]})
+def answer(t0_s=0.0, end_s=1000.0, *more):
+    """Chair answers as (t0_s, end_s) pairs, turns numbered 0, 1, ..."""
+    pairs = [(t0_s, end_s), *more]
+    return pd.DataFrame({"turn": range(len(pairs)), "t0_ns": [ns(a) for a, _ in pairs],
+                         "end_ns": [ns(b) for _, b in pairs], "first_word_method": "matched"})
 
 
 NO_TRADES = trades((-1000, 1.0)).iloc[:0]
@@ -91,6 +94,17 @@ def test_condition_flags():
     print(f"\nexcluded fraction in this list: {(~bars.price_eligible(t)).mean():.3f}")
 
 
+def test_bar_with_only_excluded_trades_is_filled():
+    b = bars.bars(bars.Prices(trades((0.5, 100.00), (1.5, 150.00, 5, 0x20)), NO_QUOTES), T, T + 2 * S)
+    assert (b["last"][1], b.volume[1], b["count"][1], b.filled[1]) == (100.00, 5, 1, True)
+
+
+def test_source_without_condition_columns():
+    t = trades((0.5, 100.00), (1.5, 100.01, 5, 0x20)).drop(columns="sale_flags")
+    q = quotes((0.5, 100.00, 100.01, 100, 100, 0x80)).drop(columns="quote_flags")
+    assert bars.price_eligible(t).all() and bars.volume_eligible(t).all() and bars.valid_quotes(q).all()
+
+
 def test_no_lookahead():
     q = quotes((-0.5, 99.99, 100.01), (0.1, 104.99, 105.01))
     t = trades((-0.5, 100.00), (0.1, 105.00))
@@ -105,6 +119,12 @@ def test_tie_rules():
     m = bars.moves(p, answer(), 0.001, horizons=(10,))
     assert m.base_mid[0] == 101.05  # a quote stamped at t is public at t; at one ns the last row (feed order) wins
     assert list(bars.trade_sides(p)) == ["above_ask"]  # the trade is compared with the quote strictly before it
+
+
+def test_trade_line_takes_a_trade_stamped_at_t():
+    t = trades((-1, 99.00), (0, 100.00), (9, 100.50), (10, 101.00))
+    m = bars.moves(bars.Prices(t, quotes((0, 100.00, 100.01))), answer(), 0.001, horizons=(10,))
+    assert (m.trade_base[0], m.trade_end[0], m.trade_move_c[0]) == (100.00, 101.00, 100.0)
 
 
 def test_trade_sides():
@@ -132,6 +152,33 @@ def test_moves():
     assert (m.reason == "").all()
 
 
+def test_moves_two_answers():
+    q = quotes((0, 100.00, 100.01), (10, 100.03, 100.04), (500, 100.10, 100.11), (530, 100.20, 100.21))
+    m = bars.moves(bars.Prices(NO_TRADES, q), answer(0, 100, (500, 600)), 0.001, horizons=(10, 30))
+    assert list(zip(m.turn, m.h_s)) == [(0, 10), (0, 30), (1, 10), (1, 30)]
+    assert list(m.move_c) == [3.0, 3.0, 0.0, 10.0]
+
+
+def test_old_baseline_trade_sets_trade_stale():
+    t = trades((-7, 100.00), (9, 100.03), (29, 100.03), (59, 100.03), (119, 100.03))  # every endpoint trade is fresh
+    m = bars.moves(bars.Prices(t, quotes((0, 100.00, 100.01))), answer(), 0.001)
+    assert m.trade_stale.all() and (m.trade_base_age_s == 7).all() and (m.trade_end_age_s == 1).all()
+
+
+def test_stale_rules():
+    halted = quotes((0, 100.00, 100.01), (9, 100.00, 100.01, 100, 100, 0x80))  # standing message invalid at +10
+    m = bars.moves(bars.Prices(NO_TRADES, halted), answer(), 0.001, horizons=(10,))
+    assert m.stale[0] and m.end_mid[0] == 100.005 and m.end_quote_age_s[0] == 1
+    edge = bars.Prices(trades((0, 100.00), (5, 100.02)), quotes((0, 100.00, 100.01), (5, 100.02, 100.03)))
+    m = bars.moves(edge, answer(), 0.001, horizons=(10,))  # exactly 5 s old at the endpoint: not stale
+    assert (m.end_quote_age_s[0], m.trade_end_age_s[0]) == (5, 5) and not m.stale[0] and not m.trade_stale[0]
+
+
+def test_whole_second_horizons_only():
+    with pytest.raises(ValueError, match="whole seconds"):
+        bars.moves(bars.Prices(NO_TRADES, quotes((0, 100.00, 100.01))), answer(), 0.001, horizons=(0.5, 10))
+
+
 def test_stale_without_quote():
     m = bars.moves(bars.Prices(NO_TRADES, quotes((5, 100.00, 100.01))), answer(), 0.001, horizons=(10,))
     assert np.isnan(m.move_c[0]) and m.stale[0] and m.wide[0] and m.trade_stale[0]
@@ -155,6 +202,9 @@ def test_anchor_range():
         brute = p.mid2(T + 10 * S + s) - p.mid2(T + s)
         assert (lo[0], hi[0]) == (brute.min(), brute.max()), extra
         assert (lo[0] / 200, hi[0] / 200) == want, extra  # doubled-mid units -> cents
+    # through moves(), the 1.001 s quote pins the half-width: 2u or 1.4u would give (-12, 10), u/2 (-4, 4)
+    m = bars.moves(p, answer(), uncertainty_s=1.0, horizons=(10,))
+    assert (m.move_lo_c[0], m.move_hi_c[0]) == (-4.0, 10.0)
 
 
 def test_answers_and_anchor_ns():
@@ -170,6 +220,25 @@ def test_answers_and_anchor_ns():
     assert list(a.first_word_method) == ["matched", "interpolated"]
 
 
+@pytest.mark.parametrize("case", ["no_trades", "all_quotes_halted", "no_quotes"])
+def test_compute_with_missing_data_still_reports(case):
+    w = pd.DataFrame({"turn": [0, 1, 2], "role": ["chair", "reporter", "chair"], "t_audio_start": [1.0, 20.0, 40.0],
+                      "t_audio_end": [19.0, 39.0, 60.0], "method": "matched"})
+    q = quotes((0, 100.00, 100.01), (30, 100.02, 100.03))
+    t = trades((0.5, 100.00), (31, 100.02))
+    if case == "no_trades":
+        t = NO_TRADES
+    elif case == "all_quotes_halted":
+        q = q.assign(quote_flags=0x80)
+    else:
+        q = NO_QUOTES
+    b, m, s = bars.compute(t, q, w, {"air_t0": T / S, "uncertainty_s": 1.0}, window_ns=(T, T + 200 * S))
+    json.dumps(s, allow_nan=False)  # the build writes this; one bad instrument must not stop it
+    assert len(b) == 200 and len(m) == 8
+    if case != "no_trades":
+        assert (m.reason == "no valid quote at or before t0").all() and len(s["missing_moves"]) == 8
+
+
 def test_window_must_be_whole_seconds():
     with pytest.raises(ValueError):
         bars.bars(bars.Prices(NO_TRADES, NO_QUOTES), T + 1, T + 5 * S)
@@ -182,14 +251,15 @@ def test_gate5():
     anchor = json.loads(paths["anchor"].read_text())
     words = pd.read_parquet(paths["official_words"])
     for sym, src in INSTRUMENTS.items():
-        read_trades, read_quotes = bars.READERS[src]
-        b, m, s = bars.compute(read_trades(sym), read_quotes(sym), words, anchor)  # read-only: writes nothing
+        source = bars.READERS[src]
+        b, m, s = bars.compute(source.trades(sym), source.quotes(sym), words, anchor)  # read-only: writes nothing
         print(f"\n{sym} Gate 5 report: " + json.dumps({k: v for k, v in s.items() if k != "missing_moves"}, indent=1))
         lo, hi = config.WINDOW_NS
         assert len(b) == (hi - lo) // S == s["window_seconds"]
         assert b.ts_close.iloc[0] == pd.Timestamp(lo + S, tz="UTC") and b.ts_close.iloc[-1] == pd.Timestamp(hi, tz="UTC")
-        n_chair = words.loc[words.role == "chair", "turn"].nunique()
-        assert len(m) == 4 * n_chair and sorted(m.h_s.unique()) == list(bars.HORIZONS_S)
+        chair = sorted(words.loc[words.role == "chair", "turn"].unique())
+        assert sorted(m.turn.unique()) == chair and len(m) == 4 * len(chair)
+        assert all(tuple(g) == bars.HORIZONS_S for _, g in m.groupby("turn").h_s)  # each answer has all four
         assert (m.move_c.notna() | (m.reason != "")).all()  # every move exists, or says why not
         assert m.move_c.notna().all(), s["missing_moves"]  # Sep 16: all 72 exist
         assert (m.below_anchor_resolution == (m.h_s < 2 * anchor["uncertainty_s"])).all()

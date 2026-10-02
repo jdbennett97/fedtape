@@ -47,6 +47,13 @@ def test_timestamps(sym):
 
 
 @pytest.mark.parametrize("sym", SYMBOLS)
+def test_feed_reaches_window_end(sym):
+    # the decoder once stopped by the capture clock, 37 s ahead of IEX's, and silently lost the window's last 37 s
+    last = load("quotes", sym).ts_utc_ns.iloc[-1]
+    assert config.WINDOW_NS[1] - last <= 5 * S, pd.Timestamp(last, tz="UTC")
+
+
+@pytest.mark.parametrize("sym", SYMBOLS)
 def test_clock_sanity_statement_burst(sym):
     ts = pd.concat([load("trades", sym).ts_utc_ns, load("quotes", sym).ts_utc_ns])
     per_min = (ts // (60 * S)).value_counts()

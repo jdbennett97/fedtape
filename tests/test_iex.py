@@ -38,9 +38,9 @@ def block(btype, body):
     return struct.pack("<II", btype, n) + body + struct.pack("<I", n)
 
 
-def segment(first_seq, messages, session=7, proto=iex.TOPS_PROTOCOL):
+def segment(first_seq, messages, session=7, proto=iex.TOPS_PROTOCOL, send=0):
     payload = b"".join(struct.pack("<H", len(m)) + m for m in messages)
-    return iex.TP_HEADER.pack(1, 0, proto, 1, session, len(payload), len(messages), 0, first_seq, 0) + payload
+    return iex.TP_HEADER.pack(1, 0, proto, 1, session, len(payload), len(messages), 0, first_seq, send) + payload
 
 
 def frame(udp_payload, vlan=False):
@@ -101,6 +101,30 @@ def test_break_after_the_window_still_cancels_its_trade(tmp_path):
     path.write_bytes(gzip.compress(SHB + IDB + body))
     trades, _, stats = iex.decode(path, ["TLT"], t0, t1, margin_ns=10**9)
     assert trades.empty and stats["broken_trades"] == 1
+
+
+def test_stop_uses_iex_send_time_not_capture_time(tmp_path):
+    # the Sep 16 capture clock ran 37 s ahead of IEX's; stopping by it lost the window's last 37 s
+    t0, t1, s, ahead = 1_000 * 10**9, 1_100 * 10**9, 10**9, 37 * 10**9
+    body = (epb(t0 + 1 + ahead, frame(segment(1, [trade(t0 + 1, "TLT", 86.0, 1)], send=t0 + 1)))
+            + epb(t1 - 1 + ahead, frame(segment(2, [quote(t1 - 1, "TLT", 86.0, 86.01)], send=t1 - 1)))
+            + epb(t1 + 5 * s + ahead, frame(segment(3, [trade(t1 + 5 * s, "TLT", 86.0, 1, mtype=iex.TRADE_BREAK)],
+                                                    send=t1 + 5 * s)))  # inside the margin: applied
+            + epb(t1 + 11 * s + ahead, frame(segment(4, [quote(t1 + 11 * s, "TLT", 1.0, 2.0)], send=t1 + 11 * s))))
+    path = tmp_path / "c.pcap.gz"
+    path.write_bytes(gzip.compress(SHB + IDB + body))
+    trades, quotes, stats = iex.decode(path, ["TLT"], t0, t1, margin_ns=10 * s)
+    assert quotes.ts_utc_ns.tolist() == [t1 - 1] and trades.empty and stats["broken_trades"] == 1
+    assert (stats["window_segments"], stats["capture_minus_send_ns"]) == (3, ahead)
+
+
+def test_capture_clock_behind_iex_is_an_error(tmp_path):
+    t0, s = 1_000 * 10**9, 10**9
+    path = tmp_path / "behind.pcap.gz"
+    path.write_bytes(gzip.compress(SHB + IDB + epb(t0, frame(segment(1, [trade(t0 + 20 * s, "TLT", 86.0, 1)],
+                                                                      send=t0 + 20 * s)))))
+    with pytest.raises(ValueError, match="capture clock is behind"):
+        iex.decode(path, ["TLT"], t0, t0 + 100 * s, margin_ns=10 * s)
 
 
 def test_overlapping_segment_keeps_its_new_messages(tmp_path):

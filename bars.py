@@ -4,11 +4,11 @@
     uv run python bars.py    # build (a few seconds) and print the Gate 5 numbers
 
 The main price is the midpoint of IEX's own best bid and offer (Open decision 6, user decision 2026-10-02). IEX-only
-trades are often more than 5 s old (34 of the 72 Sep 16 answer moves), while a quote stays the live price until it
-changes. With a 1-cent tick, a 1-cent IEX spread is also the national best bid and offer (the national bid can't be
-below IEX's, nor the national offer above it), so the IEX midpoint is the national midpoint then: 95.7% of the Sep 16
-press conference, unless the national quote is locked or crossed, which IEX data can't show. Price-eligible IEX trades
-are kept alongside as the trade line.
+trades are often more than 5 s old (the last trade is, at 34 of the 72 Sep 16 answer endpoints), while a quote stays
+the live price until it changes. With a 1-cent tick, a 1-cent IEX spread is also the national best bid and offer (the
+national bid can't be below IEX's, nor the national offer above it), so the IEX midpoint is the national midpoint then:
+95.6% of the time the Sep 16 press conference was on air, unless the national quote is locked or crossed, which IEX
+data can't show. Price-eligible IEX trades are kept alongside as the trade line.
 
 Every price lookup is backward as-of with exact matches: the price at t is the last observation stamped at or before
 t. Prices stay in integer 1/10,000 dollars (the TOPS unit) until output, so mids and moves are exact half-cents.
@@ -25,7 +25,7 @@ import fetch
 import iex
 from instruments import INSTRUMENTS
 
-READERS = {"iex_hist": (iex.trades, iex.quotes)}  # source -> readers of its decoded trades and quotes
+READERS = {"iex_hist": iex}  # source -> module with trades(sym, date), quotes(sym, date) and paths(sym, date)
 
 # TOPS v1.66 sale-condition flags and the consolidated tape's rules for them (TOPS Appendix A "Trade Eligibility
 # Guidelines"; the UTP Data Feed Services Specification v4.1 sale-condition matrix, which governs Nasdaq-listed TLT;
@@ -36,7 +36,7 @@ READERS = {"iex_hist": (iex.trades, iex.quotes)}  # source -> readers of its dec
 #   0x10 trade-through exempt  a separate indicator, not a sale condition: no effect
 #   0x08 single-price cross    "X" and auction prints: set the last price, count in volume
 # A trade with several flags follows the strictest rule (both SIP specs: a "no" takes precedence), so any excluded bit
-# excludes it. On Sep 16 the only excluded bit present is 0x20: 724 of 5,487 trades, 1.2% of shares.
+# excludes it. On Sep 16 the only excluded bit present is 0x20: 741 of 5,527 trades, 1.2% of shares.
 PRICE_EXCLUDED = 0x40 | 0x20
 VOLUME_EXCLUDED = 0
 QUOTE_UNUSABLE = 0x80 | 0x40  # TOPS Quote Update flags: symbol halted, paused or not available; pre/post-market
@@ -52,19 +52,24 @@ def units(price):
     return np.rint(np.asarray(price, dtype=float) * 10_000).astype(np.int64)
 
 
+def flags(df, column):
+    """A source's condition bits in TOPS meaning; a source without the column has no conditions (all 0)."""
+    return df[column].to_numpy(dtype=np.int64) if column in df else np.zeros(len(df), dtype=np.int64)
+
+
 def price_eligible(trades):
-    return (trades.sale_flags.to_numpy() & PRICE_EXCLUDED) == 0
+    return (flags(trades, "sale_flags") & PRICE_EXCLUDED) == 0
 
 
 def volume_eligible(trades):
-    return (trades.sale_flags.to_numpy() & VOLUME_EXCLUDED) == 0
+    return (flags(trades, "sale_flags") & VOLUME_EXCLUDED) == 0
 
 
 def valid_quotes(quotes):
     """Two-sided (both prices and sizes above 0), not locked or crossed, and the symbol trading in the regular session."""
     bid, ask = units(quotes.bid), units(quotes.ask)
     return ((bid > 0) & (ask > 0) & (quotes.bid_size.to_numpy() > 0) & (quotes.ask_size.to_numpy() > 0)
-            & (bid < ask) & ((quotes.quote_flags.to_numpy() & QUOTE_UNUSABLE) == 0))
+            & (bid < ask) & ((flags(quotes, "quote_flags") & QUOTE_UNUSABLE) == 0))
 
 
 def utc(t_ns):
@@ -173,7 +178,7 @@ def bars(prices, t0_ns, t1_ns):
 
 def trade_sides(prices):
     """Where each trade printed against the last valid IEX quote strictly before it: a quote stamped at the trade's
-    own nanosecond is usually the book after the trade (3,935 of 5,487 Sep 16 trades share one with a quote)."""
+    own nanosecond is usually the book after the trade (3,966 of 5,527 Sep 16 trades share one with a quote)."""
     bid, ask, mid2, _, _ = prices.quote(prices.t_ts_all, exact=False)
     p = prices.t_price_all
     side = np.select([np.isnan(mid2), p < bid, p == bid, 2 * p == mid2, p < ask, p == ask],
@@ -221,8 +226,11 @@ def anchor_ranges(prices, t0_ns, h_ns, u_ns):
 
 def moves(prices, ans, uncertainty_s, horizons=HORIZONS_S):
     """Every chair answer's mid moves at each horizon, with the Step 5 flags and the trade line alongside."""
-    a = ans.loc[ans.index.repeat(len(horizons))].reset_index(drop=True)
-    h = np.tile(np.asarray(horizons, dtype=np.int64), len(ans))
+    hz = np.asarray(horizons, dtype=float)
+    if (hz != np.round(hz)).any():
+        raise ValueError(f"horizons must be whole seconds, got {list(horizons)}")
+    a = ans.loc[ans.index.repeat(len(hz))].reset_index(drop=True)
+    h = np.tile(hz.astype(np.int64), len(ans))
     t0, t1 = a.t0_ns.to_numpy(), a.t0_ns.to_numpy() + h * NS
     b_bid, b_ask, b_mid2, b_age, b_valid = prices.quote(t0)
     e_bid, e_ask, e_mid2, e_age, e_valid = prices.quote(t1)
@@ -263,14 +271,15 @@ def share(x):
 def move_stats(m):
     both = m.trade_move_c.notna() & m.move_c.notna()
     diff = (m.trade_move_c - m.move_c).abs()
+    width = m.move_hi_c - m.move_lo_c
     return {"moves": len(m), "stale": int(m.stale.sum()), "wide": int(m.wide.sum()),
             "trade_stale": int(m.trade_stale.sum()), "crosses_next_turn": int(m.crosses_next_turn.sum()),
             "below_anchor_resolution": int(m.below_anchor_resolution.sum()),
             "median_abs_trade_minus_mid_c": float(diff[both].median()) if both.any() else None,
             "median_abs_trade_minus_mid_c_fresh_trades": (float(diff[both & ~m.trade_stale].median())
                                                           if (both & ~m.trade_stale).any() else None),
-            "anchor_range_nonzero": int((m.move_hi_c > m.move_lo_c).sum()),
-            "anchor_range_max_width_c": float((m.move_hi_c - m.move_lo_c).max()) if len(m) else None}
+            "anchor_range_nonzero": int((width > 0).sum()),
+            "anchor_range_max_width_c": float(width.max()) if width.notna().any() else None}
 
 
 def compute(trades, quotes, words, anchor, window_ns=config.WINDOW_NS):
@@ -286,22 +295,26 @@ def compute(trades, quotes, words, anchor, window_ns=config.WINDOW_NS):
     sides = trade_sides(p)
     air_trades = (p.t_ts_all >= on_air[0]) & (p.t_ts_all <= on_air[1])
     excluded = ~price_eligible(trades)
+    shares = int(trades["size"].sum())
     qa = m.turn.isin(ans.turn.iloc[1:-1])  # Q&A: without the opening statement (first chair turn) and closing thanks
     limit = 2 * anchor["uncertainty_s"]
+
+    def bar_shares(x):
+        # "any trade" counts odd lots too; "eligible" only trades that can set the trade line (the rest are `filled`)
+        return {"bars": len(x), "share_bars_valid_quote": share(x.quote_valid),
+                "share_bars_1c_spread": share(x.spread_c[x.quote_valid] == 1),
+                "share_bars_with_any_trade": share(x["count"] > 0),
+                "share_bars_with_eligible_trade": share(~x.filled & x["last"].notna()),
+                "trade_filled_fraction": share(x.filled)}
+
     s = {
         "window_utc": [str(pd.Timestamp(t, tz="UTC")) for t in window_ns],
         "on_air_utc": [str(pd.Timestamp(t, tz="UTC")) for t in on_air],
-        "bars": len(b), "window_seconds": (window_ns[1] - window_ns[0]) // NS,
-        "share_bars_valid_quote": share(b.quote_valid), "share_bars_1c_spread": share(b.spread_c[b.quote_valid] == 1),
-        "share_bars_with_trade": share(b["count"] > 0), "trade_filled_fraction": share(b.filled),
-        "on_air": {"bars": len(air_bars), "share_bars_valid_quote": share(air_bars.quote_valid),
-                   "share_bars_1c_spread": share(air_bars.spread_c[air_bars.quote_valid] == 1),
-                   "share_bars_with_trade": share(air_bars["count"] > 0),
-                   "trade_filled_fraction": share(air_bars.filled),
-                   "trade_sides": {k: int((sides[air_trades] == k).sum()) for k in TRADE_SIDES}},
+        "window_seconds": (window_ns[1] - window_ns[0]) // NS, **bar_shares(b),
+        "on_air": {**bar_shares(air_bars), "trade_sides": {k: int((sides[air_trades] == k).sum()) for k in TRADE_SIDES}},
         "trades": len(trades), "quotes": len(quotes),
         "excluded_trades": int(excluded.sum()), "excluded_trade_share": share(excluded),
-        "excluded_share_of_shares": round(float(trades["size"][excluded].sum() / trades["size"].sum()), 4),
+        "excluded_share_of_shares": round(float(trades["size"][excluded].sum()) / shares, 4) if shares else None,
         "chair_answers": len(ans),
         "below_anchor_resolution": {"limit_s": round(limit, 3),
                                     "horizons_s": [h for h in HORIZONS_S if h < limit],
@@ -316,25 +329,26 @@ def input_paths(date=config.DATE):
     out = config.DERIVED / date
     paths = {"official_words": out / "official_words.parquet", "anchor": out / "anchor.json"}
     for sym, src in INSTRUMENTS.items():
-        paths |= {f"trades_{sym}": out / f"trades_{sym}_iex.parquet", f"quotes_{sym}": out / f"quotes_{sym}_iex.parquet"}
+        paths |= {f"{kind}_{sym}": p for kind, p in READERS[src].paths(sym, date).items()}
     return paths
 
 
 def build(date=config.DATE):
     out = config.derived_dir(date)
+    inputs = {name: fetch.sha256(p) for name, p in input_paths(date).items()}  # a missing input fails before any write
     anchor = json.loads((out / "anchor.json").read_text())
     if not all(anchor.get("gate", {}).values()):
         raise ValueError("anchor.json does not pass Gate 4: re-run `uv run python anchor.py`")
     words = pd.read_parquet(out / "official_words.parquet")
-    result = {"air_t0_utc": anchor["air_t0_utc"], "uncertainty_s": anchor["uncertainty_s"], "instruments": {}}
+    built = {}
     for sym, src in INSTRUMENTS.items():
-        read_trades, read_quotes = READERS[src]
-        b, m, s = compute(read_trades(sym, date), read_quotes(sym, date), words, anchor)
-        json.dumps(s, allow_nan=False)  # bad stats fail here, before anything is written
+        built[sym] = compute(READERS[src].trades(sym, date), READERS[src].quotes(sym, date), words, anchor)
+        json.dumps(built[sym][2], allow_nan=False)  # bad stats fail here, before anything is written
+    for sym, (b, m, _) in built.items():
         b.assign(symbol=sym).to_parquet(out / f"bars_{sym}.parquet", index=False)
         m.assign(symbol=sym).to_parquet(out / f"moves_{sym}.parquet", index=False)
-        result["instruments"][sym] = s
-    result["inputs"] = {name: fetch.sha256(p) for name, p in input_paths(date).items()}
+    result = {"air_t0_utc": anchor["air_t0_utc"], "uncertainty_s": anchor["uncertainty_s"],
+              "instruments": {sym: s for sym, (_, _, s) in built.items()}, "inputs": inputs}
     fetch.write_atomic(out / "bars_stats.json", json.dumps(result, indent=2, allow_nan=False) + "\n")
     return result
 
@@ -347,10 +361,10 @@ def main(argv=None):
     out = config.DERIVED / args.date
     for sym in r["instruments"]:
         m = pd.read_parquet(out / f"moves_{sym}.parquet")
-        flags = m.stale.map({True: "S", False: ""}) + m.wide.map({True: "W", False: ""}) \
+        marks = m.stale.map({True: "S", False: ""}) + m.wide.map({True: "W", False: ""}) \
             + m.crosses_next_turn.map({True: "x", False: ""})
         wide = m.assign(cell=m.move_c.map("{:+.1f}".format) + " [" + m.move_lo_c.map("{:+.1f}".format) + ","
-                        + m.move_hi_c.map("{:+.1f}".format) + "]" + flags.map(lambda f: f" {f}" if f else ""))
+                        + m.move_hi_c.map("{:+.1f}".format) + "]" + marks.map(lambda f: f" {f}" if f else ""))
         print(f"{sym} mid moves in cents [anchor range]; S stale, W wide, x crosses into the next turn")
         print(wide.pivot(index="turn", columns="h_s", values="cell").to_string())
     print(json.dumps(r, indent=2))
