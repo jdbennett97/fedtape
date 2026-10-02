@@ -181,5 +181,11 @@ def trades(symbol, date=config.DATE):
     return pd.read_parquet(config.DERIVED / date / f"trades_{symbol}_iex.parquet")
 
 
+def quotes(symbol, date=config.DATE):
+    """IEX's own best bid and offer: ts_utc_ns, symbol, bid_size, bid, ask, ask_size, quote_flags, source. Rows that
+    share a timestamp are in feed order (decode's stable sort)."""
+    return pd.read_parquet(config.DERIVED / date / f"quotes_{symbol}_iex.parquet")
+
+
 if __name__ == "__main__":
     print(json.dumps(build(), indent=2))

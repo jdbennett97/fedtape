@@ -8,6 +8,8 @@ Setup: `uv sync`, then copy `.env.example` to `.env` and fill in keys. Run anyth
 
 Known limits (v0):
 - Prices are IEX-only (one exchange), from IEX HIST. Data provided for free by IEX. By accessing or using IEX Historical Data, you agree to the [IEX Historical Data Terms of Use](https://www.iex.io/legal/hist-data-terms).
+- The main price is the midpoint of IEX's own best bid and offer, not the national best bid and offer (NBBO). It equals the NBBO midpoint whenever IEX's spread is 1 cent (95.7% of the Sep 16 press conference), unless the NBBO is locked or crossed; moves where IEX's spread is wider are flagged `wide`. Price-eligible IEX trades are shown alongside (`bars.py`).
+- IEX serves HIST files only for the trailing twelve months, so keep `data/raw/<date>/` backed up: `fetch` can't get the Sep 16 file after about Sep 2027.
 - The IEX decode stops reading at 4:00:10 PM ET (`read_until_utc_ns` in `iex_decode_stats.json`), so a trade break IEX sends later that day is not applied. Breaks are rare (none in the window on Sep 16).
 
 On Windows with Smart App Control on, create the environment with Python's standard launcher first, then let uv fill it
