@@ -22,8 +22,8 @@ def ns(t):
 
 
 def quotes(*rows):
-    """(t_s, bid, ask) or (t_s, bid, ask, bid_size, ask_size, flags), t_s relative to T."""
-    full = [r if len(r) == 6 else (*r, 100, 100, 0) for r in rows]
+    """(t_s, bid, ask[, bid_size[, ask_size[, flags]]]), t_s relative to T; sizes default to 100 and flags to 0."""
+    full = [(*r, *(100, 100, 0)[len(r) - 3:]) for r in rows]
     return pd.DataFrame({"ts_utc_ns": [ns(r[0]) for r in full], "symbol": "TLT",
                          "bid_size": [r[3] for r in full], "bid": [r[1] for r in full], "ask": [r[2] for r in full],
                          "ask_size": [r[4] for r in full], "quote_flags": [r[5] for r in full], "source": "IEX"})
@@ -99,10 +99,13 @@ def test_bar_with_only_excluded_trades_is_filled():
     assert (b["last"][1], b.volume[1], b["count"][1], b.filled[1]) == (100.00, 5, 1, True)
 
 
-def test_source_without_condition_columns():
-    t = trades((0.5, 100.00), (1.5, 100.01, 5, 0x20)).drop(columns="sale_flags")
-    q = quotes((0.5, 100.00, 100.01, 100, 100, 0x80)).drop(columns="quote_flags")
-    assert bars.price_eligible(t).all() and bars.volume_eligible(t).all() and bars.valid_quotes(q).all()
+def test_condition_columns_are_required():
+    # a reader that drops or renames them must fail, not let odd lots set the price or halted quotes set the mid
+    with pytest.raises(ValueError, match="sale_flags"):
+        bars.price_eligible(trades((0.5, 100.00), (1.5, 100.01, 5, 0x20)).drop(columns="sale_flags"))
+    with pytest.raises(ValueError, match="quote_flags"):
+        bars.valid_quotes(quotes((0.5, 100.00, 100.01, 100, 100, 0x80)).drop(columns="quote_flags"))
+    assert list(quotes((0, 100.00, 100.01, 200)).iloc[0][["bid_size", "ask_size", "quote_flags"]]) == [200, 100, 0]
 
 
 def test_no_lookahead():
@@ -132,6 +135,8 @@ def test_trade_sides():
     t = trades((-1.0, 100.00), (1, 99.99), (1, 100.00), (1, 100.005), (1, 100.01), (1, 100.02), (1, 100.03))
     assert list(bars.trade_sides(bars.Prices(t, q))) == ["no_quote", "below_bid", "bid", "inside", "mid", "ask",
                                                          "above_ask"]
+    one_sided = quotes((0.0, 100.00, 100.02), (0.5, 0.0, 100.02))  # the standing quote at 1 s is invalid
+    assert list(bars.trade_sides(bars.Prices(trades((1, 99.95)), one_sided))) == ["no_quote"]
 
 
 def test_moves():
@@ -208,16 +213,23 @@ def test_anchor_range():
 
 
 def test_answers_and_anchor_ns():
-    assert bars.anchor_ns(1789583421.913) == 1_789_583_421_913_000_000
+    base = 1_789_583_421_913_000_000
+    assert bars.anchor_ns(1789583421.913) == bars.anchor_ns(np.float64(1789583421.913)) == base
     w = pd.DataFrame({"turn": [0, 0, 1, 2, 2], "role": ["chair", "chair", "reporter", "chair", "chair"],
-                      "t_audio_start": [1.0, 2.0, 3.0, 4.25, 5.0], "t_audio_end": [1.5, 2.5, 3.5, 4.5, 5.75],
+                      "t_audio_start": [1.0, 2.0, 3.0, 4.25, 5.0], "t_audio_end": [2.75, 2.5, 3.5, 4.5, 5.75],
                       "method": ["matched", "matched", "matched", "interpolated", "matched"]})
     a = bars.answers(w, 1789583421.913)
-    base = 1_789_583_421_913_000_000
     assert list(a.turn) == [0, 2]
     assert list(a.t0_ns) == [base + 1 * S, base + 4_250_000_000]
-    assert list(a.end_ns) == [base + 2_500_000_000, base + 5_750_000_000]
+    assert list(a.end_ns) == [base + 2_750_000_000, base + 5_750_000_000]  # turn 0's first word overlaps past its last
     assert list(a.first_word_method) == ["matched", "interpolated"]
+
+
+@pytest.mark.parametrize("anchor", [{}, {"gate": {}}, {"gate": {"networks": True, "no_cuts": False}}])
+def test_anchor_must_pass_gate4(anchor):
+    with pytest.raises(ValueError, match="Gate 4"):
+        bars.check_anchor(anchor)
+    assert bars.check_anchor({"gate": {"networks": True}}) == {"gate": {"networks": True}}
 
 
 @pytest.mark.parametrize("case", ["no_trades", "all_quotes_halted", "no_quotes"])
@@ -252,7 +264,8 @@ def test_gate5():
     words = pd.read_parquet(paths["official_words"])
     for sym, src in INSTRUMENTS.items():
         source = bars.READERS[src]
-        b, m, s = bars.compute(source.trades(sym), source.quotes(sym), words, anchor)  # read-only: writes nothing
+        b, m, s = bars.compute(source.trades(sym), source.quotes(sym), words, anchor,
+                               config.window_ns(config.DATE))  # read-only: writes nothing
         print(f"\n{sym} Gate 5 report: " + json.dumps({k: v for k, v in s.items() if k != "missing_moves"}, indent=1))
         lo, hi = config.WINDOW_NS
         assert len(b) == (hi - lo) // S == s["window_seconds"]

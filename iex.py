@@ -86,15 +86,17 @@ def decode(path, symbols, t0_ns, t1_ns, margin_ns=10 * NS, progress_every=20_000
     """Trades, quotes and stats for `symbols` with message timestamps in [t0_ns, t1_ns). Broken trades are removed.
 
     Reading stops at the first IEX-TP segment that IEX sent after t1_ns + margin_ns, so a trade break sent later that
-    day is never seen; the cutoff is recorded as stats["read_until_utc_ns"]. The stop uses IEX's send time, not the
-    capture clock: on Sep 16 the capture clock ran 37.000 s ahead of IEX's clock (TAI vs UTC, it seems), and stopping by
-    it cut the last 37 s of the window (found in the Step 5 review, 2026-10-02)."""
+    day is never seen; the cutoff is stats["read_until_utc_ns"], and stats["last_send_utc_ns"] records how far IEX's
+    feed was actually read. The stop uses IEX's send time, not the capture clock: on Sep 16 the capture clock ran
+    37.000 s ahead of IEX's clock (TAI vs UTC, it seems), and stopping by it cut the last 37 s of the window (found in the
+    Step 5 review, 2026-10-02). Every segment's capture-minus-send offset must stay within margin_ns of the first one's,
+    so a corrupt send time raises instead of silently ending the decode."""
     want = {s.ljust(8).encode(): s for s in symbols}
     trades, quotes, broken = [], [], set()
     # explicit zeros, so "no gaps" is a recorded 0 rather than a missing key
     stats, next_seq = Counter(dict.fromkeys(("non_iex_packets", "duplicate_segments", "overlapping_segments",
                                              "seq_gaps", "seq_gap_messages", "malformed_segments"), 0)), None
-    started = time.monotonic()
+    started, offset = time.monotonic(), None  # offset: capture clock minus IEX's send time, from the first segment
     for cap_ns, pkt in packets(path):
         stats["packets"] += 1
         if progress_every and stats["packets"] % progress_every == 0:
@@ -103,6 +105,8 @@ def decode(path, symbols, t0_ns, t1_ns, margin_ns=10 * NS, progress_every=20_000
                   f"capture time {time.strftime('%H:%M:%S', time.gmtime(cap_ns // NS))} UTC", file=sys.stderr, flush=True)
         if cap_ns < t0_ns - margin_ns:  # a fast skip: the capture clock runs ahead of IEX's (checked below)
             continue
+        if offset is not None and cap_ns - offset > t1_ns + 2 * margin_ns:
+            break  # backstop for a capture whose tail holds no TOPS segment to stop on
         tp = udp_payload(pkt)
         if tp is None or len(tp) < TP_HEADER.size:
             stats["non_iex_packets"] += 1
@@ -111,12 +115,17 @@ def decode(path, symbols, t0_ns, t1_ns, margin_ns=10 * NS, progress_every=20_000
         if proto != TOPS_PROTOCOL:
             stats["non_iex_packets"] += 1
             continue
+        if offset is None:
+            if cap_ns - send_ns < -margin_ns:
+                raise ValueError("the capture clock is behind IEX's send time by more than the margin, so the fast "
+                                 "skip before the window could have dropped messages")
+            offset = stats["capture_minus_send_ns"] = cap_ns - send_ns
+        elif abs(cap_ns - send_ns - offset) > margin_ns:
+            raise ValueError(f"a segment's send time is {(cap_ns - send_ns - offset) / NS:+.3f} s off the capture "
+                             "clock's usual offset: a corrupt send time would end the decode early")
         if send_ns > t1_ns + margin_ns:
             break
-        if cap_ns - send_ns < -margin_ns:
-            raise ValueError("the capture clock is behind IEX's send time by more than the margin, so the fast skip "
-                             "before the window could have dropped messages")
-        stats.setdefault("capture_minus_send_ns", cap_ns - send_ns)  # first segment read
+        stats["last_send_utc_ns"] = send_ns
         stats["window_segments"] += 1
         skip = 0  # leading messages already seen (a retransmission that overlaps what we have)
         if count:
@@ -173,7 +182,7 @@ def build(date=config.DATE):
     if raw is None:
         raise FileNotFoundError(f"no IEX TOPS 1.6 file in {config.RAW / date} (run: python fetch.py iex {date})")
     symbols = [s for s, src in INSTRUMENTS.items() if src == "iex_hist"]
-    trades, quotes, stats = decode(raw, symbols, *config.WINDOW_NS)
+    trades, quotes, stats = decode(raw, symbols, *config.window_ns(date))
     out = config.derived_dir(date)
     for s in symbols:
         trades[trades.symbol == s].to_parquet(out / f"trades_{s}_iex.parquet", index=False)

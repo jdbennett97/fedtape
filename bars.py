@@ -53,8 +53,11 @@ def units(price):
 
 
 def flags(df, column):
-    """A source's condition bits in TOPS meaning; a source without the column has no conditions (all 0)."""
-    return df[column].to_numpy(dtype=np.int64) if column in df else np.zeros(len(df), dtype=np.int64)
+    """A source's condition bits in TOPS meaning. Every source supplies the column (zeros if it has no conditions), so
+    a reader that drops or renames it fails here instead of letting odd lots set the price."""
+    if column not in df:
+        raise ValueError(f"no {column} column: a source without conditions must supply zeros")
+    return df[column].to_numpy(dtype=np.int64)
 
 
 def price_eligible(trades):
@@ -77,21 +80,27 @@ def utc(t_ns):
     return pd.to_datetime(np.asarray(t_ns, dtype=np.int64).astype("datetime64[ns]"), utc=True)
 
 
-def asof(obs_ns, query_ns, exact=True):
-    """For each query time, the row of the last observation stamped at or before it (strictly before when
-    exact=False), or -1 if there is none. obs_ns must be sorted. Rows sharing a timestamp resolve to the last one, so
+class Stamps:
+    """Sorted observation times, set up once for as-of lookups. Rows sharing a timestamp resolve to the last one, so
     feed order decides."""
-    obs_ns, query_ns = np.asarray(obs_ns, dtype=np.int64), np.asarray(query_ns, dtype=np.int64)
-    if len(obs_ns) and (np.diff(obs_ns) < 0).any():
-        raise ValueError("observations are not sorted by time")
-    last = np.flatnonzero(np.r_[obs_ns[1:] != obs_ns[:-1], True]) if len(obs_ns) else np.array([], dtype=np.int64)
-    right = pd.DataFrame({"t": utc(obs_ns[last]), "row": last.astype(float)})
-    left = pd.DataFrame({"t": utc(query_ns), "k": np.arange(len(query_ns))})
-    m = pd.merge_asof(left.sort_values("t", kind="stable"), right, on="t", direction="backward",
-                      allow_exact_matches=exact)
-    out = np.empty(len(query_ns), dtype=np.int64)
-    out[m.k.to_numpy()] = m.row.fillna(-1).to_numpy().astype(np.int64)
-    return out
+
+    def __init__(self, ts):
+        ts = np.asarray(ts, dtype=np.int64)
+        if (np.diff(ts) < 0).any():
+            raise ValueError("observations are not sorted by time")
+        last = np.flatnonzero(np.r_[ts[1:] != ts[:-1], True]) if len(ts) else np.array([], dtype=np.int64)
+        self.right = pd.DataFrame({"t": utc(ts[last]), "row": last.astype(float)})
+
+    def asof(self, query_ns, exact=True):
+        """For each query time, the row of the last observation stamped at or before it (strictly before when
+        exact=False), or -1 if there is none."""
+        query_ns = np.asarray(query_ns, dtype=np.int64)
+        left = pd.DataFrame({"t": utc(query_ns), "k": np.arange(len(query_ns))})
+        m = pd.merge_asof(left.sort_values("t", kind="stable"), self.right, on="t", direction="backward",
+                          allow_exact_matches=exact)
+        out = np.empty(len(query_ns), dtype=np.int64)
+        out[m.k.to_numpy()] = m.row.fillna(-1).to_numpy().astype(np.int64)
+        return out
 
 
 def in_bar(ts, close_ns):
@@ -118,23 +127,29 @@ class Prices:
         ve = volume_eligible(trades)
         self.vol_ts = self.t_ts_all[ve]
         self.vol_cum = np.r_[0, np.cumsum(trades["size"].to_numpy(dtype=np.int64)[ve])]
+        self.q_at, self.v_at, self.t_at = Stamps(self.q_ts), Stamps(self.v_ts), Stamps(self.t_ts)
+
+    def last_valid(self, t_ns, exact=True):
+        """The last valid quote's bid and ask at or before each time (strictly before if not exact), NaN if none."""
+        i = self.v_at.asof(t_ns, exact)
+        return take(self.v_bid, i, np.nan), take(self.v_ask, i, np.nan)
 
     def quote(self, t_ns, exact=True):
         """At each time: the last valid quote's bid, ask and doubled mid (NaN if none), the age in ns of the standing
         quote message of any kind (-1 if none), and whether that message is valid."""
-        iv, im = asof(self.v_ts, t_ns, exact), asof(self.q_ts, t_ns, exact)
-        bid, ask = take(self.v_bid, iv, np.nan), take(self.v_ask, iv, np.nan)
+        bid, ask = self.last_valid(t_ns, exact)
+        im = self.q_at.asof(t_ns, exact)
         return bid, ask, bid + ask, age(t_ns, self.q_ts, im), take(self.q_valid, im, False)
 
     def trade(self, t_ns, exact=True):
         """At each time: the last price-eligible trade's price (NaN if none) and its age in ns (-1 if none)."""
-        i = asof(self.t_ts, t_ns, exact)
+        i = self.t_at.asof(t_ns, exact)
         return take(self.t_price, i, np.nan), age(t_ns, self.t_ts, i)
 
     def mid2(self, t_ns):
         """The last valid quote's bid + ask (twice the mid) at or before each time, NaN if none."""
-        i = asof(self.v_ts, t_ns)
-        return take(self.v_bid, i, np.nan) + take(self.v_ask, i, np.nan)
+        bid, ask = self.last_valid(t_ns)
+        return bid + ask
 
 
 def take(values, i, fill):
@@ -156,7 +171,7 @@ def bars(prices, t0_ns, t1_ns):
     if t0_ns % NS or t1_ns % NS:
         raise ValueError("the bar window must start and end on whole seconds")
     close = np.arange(t0_ns + NS, t1_ns + 1, NS, dtype=np.int64)
-    bid, ask, mid2, age, valid = prices.quote(close, exact=False)  # the state just before each close
+    bid, ask, mid2, q_age, valid = prices.quote(close, exact=False)  # the state just before each close
     q_lo, q_hi = in_bar(prices.q_ts, close)
     last, _ = prices.trade(close, exact=False)
     e_lo, e_hi = in_bar(prices.t_ts, close)
@@ -167,7 +182,7 @@ def bars(prices, t0_ns, t1_ns):
         "mid": mid2 / 20_000, "bid": bid / 10_000, "ask": ask / 10_000,
         "spread_c": (ask - bid) / 100,
         "quote_valid": valid & has_mid,
-        "quote_age_s": np.where(age >= 0, age / NS, np.nan),
+        "quote_age_s": np.where(q_age >= 0, q_age / NS, np.nan),
         "n_quotes": q_hi - q_lo,
         "last": last / 10_000,
         "volume": prices.vol_cum[v_hi] - prices.vol_cum[v_lo],
@@ -177,33 +192,35 @@ def bars(prices, t0_ns, t1_ns):
 
 
 def trade_sides(prices):
-    """Where each trade printed against the last valid IEX quote strictly before it: a quote stamped at the trade's
-    own nanosecond is usually the book after the trade (3,966 of 5,527 Sep 16 trades share one with a quote)."""
-    bid, ask, mid2, _, _ = prices.quote(prices.t_ts_all, exact=False)
+    """Where each trade printed against the IEX quote standing strictly before it: a quote stamped at the trade's own
+    nanosecond is usually the book after the trade (3,966 of 5,527 Sep 16 trades share one with a quote). A standing
+    quote that is invalid (halted, one-sided, crossed) gives no_quote rather than a comparison with an older one."""
+    bid, ask, mid2, _, valid = prices.quote(prices.t_ts_all, exact=False)
     p = prices.t_price_all
-    side = np.select([np.isnan(mid2), p < bid, p == bid, 2 * p == mid2, p < ask, p == ask],
+    side = np.select([np.isnan(mid2) | ~valid, p < bid, p == bid, 2 * p == mid2, p < ask, p == ask],
                      ["no_quote", "below_bid", "bid", "mid", "inside", "ask"], "above_ask")
     return pd.Series(side, name="side")
 
 
 def anchor_ns(air_t0):
-    """anchor.json's air_t0 (Unix seconds, a float) -> int ns, exactly as written (repr is the shortest round trip)."""
-    return int(Decimal(repr(air_t0)) * NS)
+    """anchor.json's air_t0 (Unix seconds, a float) -> int ns, exactly as written (repr is the shortest round trip;
+    float() first, since a numpy float's repr is 'np.float64(...)')."""
+    return int(Decimal(repr(float(air_t0))) * NS)
 
 
 def answers(words, air_t0):
-    """One row per chair turn: turn, t0_ns (air time of its first official word), end_ns (of its last word's end),
-    and the first word's alignment method."""
+    """One row per chair turn: turn, t0_ns (air time of its first official word), end_ns (the latest word end in the
+    turn: Whisper words can overlap, so the last word need not end last), and the first word's alignment method."""
     chair = words[words.role == "chair"]
     if chair.empty:
         raise ValueError("no chair words in official_words")
     g = chair.groupby("turn", sort=True)
-    first, last = g.head(1).set_index("turn").sort_index(), g.tail(1).set_index("turn").sort_index()
+    first, end = g.head(1).set_index("turn").sort_index(), g.t_audio_end.max()
     base = anchor_ns(air_t0)
     return pd.DataFrame({
         "turn": first.index.to_numpy(),
         "t0_ns": base + np.rint(first.t_audio_start.to_numpy() * NS).astype(np.int64),
-        "end_ns": base + np.rint(last.t_audio_end.to_numpy() * NS).astype(np.int64),
+        "end_ns": base + np.rint(end.loc[first.index].to_numpy() * NS).astype(np.int64),
         "first_word_method": first["method"].to_numpy(),
     })
 
@@ -237,7 +254,7 @@ def moves(prices, ans, uncertainty_s, horizons=HORIZONS_S):
     tb, tb_age = prices.trade(t0)
     te, te_age = prices.trade(t1)
     lo, hi = anchor_ranges(prices, t0, h * NS, round(uncertainty_s * NS))
-    fresh = lambda age, valid: valid & (age >= 0) & (age <= STALE_S * NS)  # noqa: E731
+    fresh = lambda old, valid: valid & (old >= 0) & (old <= STALE_S * NS)  # noqa: E731
     reason = np.select([np.isnan(b_mid2), np.isnan(e_mid2)],
                        ["no valid quote at or before t0", "no valid quote at or before t0 + h"], "")
     return pd.DataFrame({
@@ -282,16 +299,17 @@ def move_stats(m):
             "anchor_range_max_width_c": float(width.max()) if width.notna().any() else None}
 
 
-def compute(trades, quotes, words, anchor, window_ns=config.WINDOW_NS):
-    """(bars, moves, stats) for one instrument; pure (reads no files)."""
+def compute(trades, quotes, words, anchor, window_ns):
+    """(bars, moves, stats) for one instrument; pure (reads no files). window_ns is the event date's bar window,
+    config.window_ns(date), passed in so a build for one date can't use another's."""
     p = Prices(trades, quotes)
     b = bars(p, *window_ns)
     ans = answers(words, anchor["air_t0"])
     m = moves(p, ans, anchor["uncertainty_s"])
     on_air = (anchor_ns(anchor["air_t0"]) + round(words.t_audio_start.min() * NS),
               anchor_ns(anchor["air_t0"]) + round(words.t_audio_end.max() * NS))
-    close = np.arange(window_ns[0] + NS, window_ns[1] + 1, NS)
-    air_bars = b[(close > on_air[0]) & (close - NS <= on_air[1])]  # bars [t - 1 s, t) that overlap the broadcast
+    air_lo, air_hi = (pd.Timestamp(t, tz="UTC") for t in on_air)
+    air_bars = b[(b.ts_close > air_lo) & (b.ts_close - pd.Timedelta(seconds=1) <= air_hi)]  # bars overlapping the air
     sides = trade_sides(p)
     air_trades = (p.t_ts_all >= on_air[0]) & (p.t_ts_all <= on_air[1])
     excluded = ~price_eligible(trades)
@@ -333,16 +351,23 @@ def input_paths(date=config.DATE):
     return paths
 
 
+def check_anchor(anchor):
+    """The anchor, if it passed Gate 4; a missing or empty gate is not a pass."""
+    gate = anchor.get("gate")
+    if not gate or not all(gate.values()):
+        raise ValueError("anchor.json does not pass Gate 4: re-run `uv run python anchor.py`")
+    return anchor
+
+
 def build(date=config.DATE):
     out = config.derived_dir(date)
     inputs = {name: fetch.sha256(p) for name, p in input_paths(date).items()}  # a missing input fails before any write
-    anchor = json.loads((out / "anchor.json").read_text())
-    if not all(anchor.get("gate", {}).values()):
-        raise ValueError("anchor.json does not pass Gate 4: re-run `uv run python anchor.py`")
+    anchor = check_anchor(json.loads((out / "anchor.json").read_text()))
     words = pd.read_parquet(out / "official_words.parquet")
     built = {}
     for sym, src in INSTRUMENTS.items():
-        built[sym] = compute(READERS[src].trades(sym, date), READERS[src].quotes(sym, date), words, anchor)
+        built[sym] = compute(READERS[src].trades(sym, date), READERS[src].quotes(sym, date), words, anchor,
+                             config.window_ns(date))
         json.dumps(built[sym][2], allow_nan=False)  # bad stats fail here, before anything is written
     for sym, (b, m, _) in built.items():
         b.assign(symbol=sym).to_parquet(out / f"bars_{sym}.parquet", index=False)
