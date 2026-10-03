@@ -36,7 +36,8 @@
   audio.pause();
   const resources = [performance.getEntriesByType('navigation')[0], ...performance.getEntriesByType('resource')];
   const external = resources.map((r) => r.name).filter((u) => new URL(u).origin !== location.origin);
-  const ok = rows.filter((r) => r.latency_ms !== null && Math.abs(r.offset_s) < 1 && r.advancing);
+  // a pass: playback started at the first word (within 1 s), within 1 s of the click, and kept going
+  const ok = rows.filter((r) => r.latency_ms !== null && r.latency_ms < 1000 && Math.abs(r.offset_s) < 1 && r.advancing);
   return {
     answers: rows.length,
     passed: ok.length,

@@ -48,7 +48,8 @@ def et_offset_ms(date):
 def xts(utc_ns, offset_ms, unit="ms"):
     """Plotly date-axis values as naive New York wall-clock strings. Plotly shows a numeric date in the viewer's own
     time zone (seen: 2:30 PM ET drawn as 7:30 AM in a Los Angeles browser) but a string exactly as written."""
-    ms = np.rint(np.asarray(utc_ns, dtype=np.float64) / 1e6).astype(np.int64) + offset_ms
+    ns = np.asarray(utc_ns, dtype=np.int64)  # integers: float64 can't hold ns since the epoch (4 points came out 1 ms off)
+    ms = (ns + 500_000) // 1_000_000 + offset_ms
     return np.datetime_as_string(ms.astype("datetime64[ms]"), unit=unit).tolist()
 
 
@@ -150,11 +151,21 @@ def turn_labels(turns, answers):
     return names
 
 
-def runs_into(t_ns, turn_start_ns, turn_ids, names, broadcast_end_ns):
+def runs_into(t_ns, answer_turn, turn_start_ns, turn_ids, names, broadcast_end_ns):
+    """What a window that ends after its answer runs into: the turn airing at t_ns, or the next turn when t_ns falls in
+    the pause after the answer (seen on Sep 16: Answer 7's +30 s window ends 3.9 s before the moderator speaks)."""
     if t_ns > broadcast_end_ns:
         return "after the press conference"
-    i = int(np.searchsorted(turn_start_ns, t_ns, side="right")) - 1
-    return f"runs into {names[turn_ids[max(i, 0)]]}"
+    i = max(int(np.searchsorted(turn_start_ns, t_ns, side="right")) - 1, 0)
+    if turn_ids[i] == answer_turn:
+        i += 1
+    return f"runs into {names[turn_ids[i]]}" if i < len(turn_ids) else "after the press conference"
+
+
+def direction(row):
+    """up / down when every clock shift agrees, no change when every shift gives exactly 0, else could be zero."""
+    lo, hi = row["move_lo_c"], row["move_hi_c"]
+    return "up" if lo > 0 else "down" if hi < 0 else "no change" if lo == hi == 0 else "could be zero"
 
 
 def move_view(row, into, u):
@@ -162,9 +173,8 @@ def move_view(row, into, u):
     pills, keys = [], []
     missing = bool(row.get("reason"))
     grey = bool(row["below_anchor_resolution"]) or missing
-    if missing:
-        pills.append(("grey", row["reason"]))
-        keys.append("missing")
+    if missing:  # no price: nothing else about the move means anything
+        return "mv-row mv-grey", [("grey", row["reason"])], ["missing"]
     if row["below_anchor_resolution"]:
         pills.append(("grey", "too short to time"))
         keys.append("grey")
@@ -177,7 +187,7 @@ def move_view(row, into, u):
     if row["stale"]:
         pills.append(("red", "stale quote"))
         keys.append("stale")
-    if not missing and not (row["move_lo_c"] > 0 or row["move_hi_c"] < 0):
+    if direction(row) == "could be zero":
         pills.append(("grey", "could be zero"))
         keys.append("zero")
     flagged = row["crosses_next_turn"] or row["wide"] or row["stale"]
@@ -190,8 +200,8 @@ SENTENCES = {
             "can't tell whether the price changed before or after the word.",
     "cross": "Runs into: the Chair had finished by then, so this change also covers what came next; it isn't this "
              "answer alone.",
-    "wide": "Wide quote: IEX's buy/sell gap was 2 cents or more at the start or end, so this midpoint may be up to "
-            "half a cent off the national one.",
+    "wide": "Wide quote: IEX's buy/sell gap was wider than 1 cent at the start or end, so this midpoint may differ "
+            "from the national one (by up to half a cent when the gap is 2 cents).",
     "stale": "Stale quote: IEX's quote at the start or end was unusable or more than 5 s old (a feed gap), so the "
              "price may be out of date.",
     "zero": "Could be zero: depending on exactly when the word aired, the price may not have moved at all, or moved "
@@ -223,14 +233,13 @@ def moves_rows_html(rows, intos, u):
                        f'<span></span><span></span>{pill_line(pills)}</div>')
             continue
         lo, hi, c = r["move_lo_c"], r["move_hi_c"], r["move_c"]
-        direction = "up" if lo > 0 else "down" if hi < 0 else "could be zero"
         rng = "exact" if lo == hi else f"{signed(lo)} to {signed(hi)}¢"
         change = f"({signed(c)}¢)" if r["below_anchor_resolution"] else f"{signed(c)}¢"
         tip = html.escape(r.get("tip", ""), quote=True)
         bar = "" if r["below_anchor_resolution"] else range_bar(lo, hi, c, scale)
         out.append(f'<div class="{cls}" {attrs} title="{tip}"><span class="mv-h">{h}</span>'
                    f'<span><span class="mv-c">{change}</span><br><span class="mv-bp">{signed(r["move_bp"])} bp</span></span>'
-                   f'<span class="mv-rng">{rng}{bar}</span><span class="mv-dir">{direction}</span>{pill_line(pills)}</div>')
+                   f'<span class="mv-rng">{rng}{bar}</span><span class="mv-dir">{direction(r)}</span>{pill_line(pills)}</div>')
     lines = [SENTENCES[k].format(u=u) for k in dict.fromkeys(keys)]
     return "".join(out), lines
 
@@ -268,38 +277,46 @@ def tip(r):
     t = (f"midpoint ${r['base_mid']:.3f} → ${r['end_mid']:.3f}; spread {r['base_spread_c']:.0f}¢ → "
          f"{r['end_spread_c']:.0f}¢; quote ages {r['base_quote_age_s']:.1f} s / {r['end_quote_age_s']:.1f} s")
     if pd.notna(r["trade_move_c"]):
-        t += (f". IEX trades alone: {signed(r['trade_move_c'])}¢ (last trades {r['trade_base_age_s']:.0f} s and "
-              f"{r['trade_end_age_s']:.0f} s old{'; stale' if r['trade_stale'] else ''})")
+        t += (f". IEX trades alone: {signed(r['trade_move_c'])}¢ (last trades {r['trade_base_age_s']:.1f} s and "
+              f"{r['trade_end_age_s']:.1f} s old{'; one is over 5 s old' if r['trade_stale'] else ''})")
     return t
 
 
 def steps(ts_ns, values, offset_ms, unit="ms"):
     """An hv step series keeping only the points where the value changes (exact for hv lines), plus the last."""
     values = np.asarray(values)
+    if len(values) == 0:
+        return [], []
     keep = np.r_[True, values[1:] != values[:-1]]
     keep[-1] = True
     return xts(np.asarray(ts_ns)[keep], offset_ms, unit), [round(float(v), 4) for v in values[keep]]
 
 
-def figure(sym, about, data, answers, offset_ms, on_air, u, statement):
+def figure(sym, about, data, answers, offset_ms, on_air, u, statement, window):
     """The chart for one instrument as a plain dict, built once. shapes[0..7] and annotations[0..5] are slots that
-    a click fills through Plotly.relayout; shapes[0] is kept for Step 6b's cursor."""
-    q, b, t = data["quotes"], data["bars"], data["trades"]
+    a click fills through Plotly.relayout; shapes[0] is kept for Step 6b's cursor. Every series is drawn from the exact
+    quote and trade times (a band from 1 s bars trailed the line by up to 1 s)."""
+    q, t = data["quotes"], data["trades"]
     mx, my = steps(q.ts_utc_ns, (q.bid + q.ask) / 2, offset_ms)
-    close = b.ts_close.astype("int64").to_numpy()
-    bx, by = steps(close, b["bid"], offset_ms, "s")
-    ax, ay = steps(close, b["ask"], offset_ms, "s")
-    air = (b.ts_close >= pd.Timestamp(on_air[0], tz="UTC")) & (b.ts_close <= pd.Timestamp(on_air[1], tz="UTC"))
-    y_air = [float(b.loc[air, "bid"].min()) - 0.02, float(b.loc[air, "ask"].max()) + 0.02]
-    y_all = [float(b["bid"].min()) - 0.02, float(b["ask"].max()) + 0.02]
+    bx, by = steps(q.ts_utc_ns, q.bid, offset_ms)
+    ax, ay = steps(q.ts_utc_ns, q.ask, offset_ms)
+
+    def y_range(lo_ns, hi_ns):
+        held = q[(q.ts_utc_ns >= lo_ns) & (q.ts_utc_ns <= hi_ns)]
+        if held.empty:
+            return [0, 1]
+        return [round(float(held.bid.min()) - 0.02, 4), round(float(held.ask.max()) + 0.02, 4)]
+
+    y_air, y_all = y_range(*on_air), y_range(*window)
     last_end = max(a["t0_ns"] for a in answers) + 120 * NS
     x_air = [xt(on_air[0] - 65 * NS, offset_ms), xt(max(on_air[1], last_end) + 50 * NS, offset_ms)]
-    x_all = [xt(int(close[0]) - NS, offset_ms), xt(int(close[-1]), offset_ms)]
+    x_all = [xt(window[0], offset_ms), xt(window[1], offset_ms)]
     slot_line = {"type": "line", "xref": "x", "yref": "y", "x0": x_air[0], "x1": x_air[0], "y0": y_air[0], "y1": y_air[0],
                  "visible": False, "line": {"color": INK, "width": 1}}
+    band = dict(slot_line, type="rect", yref="paper", y0=0, y1=1, line={"width": 0}, layer="below")
     shapes = [dict(slot_line, yref="paper", y0=0, y1=1),  # 0: Step 6b cursor
-              dict(slot_line, type="rect", line={"width": 0}, fillcolor="rgba(29,158,117,0.14)", layer="below"),  # 1
-              dict(slot_line, type="rect", line={"width": 0}, fillcolor="rgba(127,119,221,0.28)", layer="below"),  # 2
+              dict(band, fillcolor="rgba(29,158,117,0.14)"),  # 1: the selected answer (full height at any zoom)
+              dict(band, fillcolor="rgba(127,119,221,0.28)"),  # 2: first word +/- uncertainty_s
               dict(slot_line, line={"color": "#888780", "width": 1, "dash": "dash"})]  # 3: price at first word
     shapes += [dict(slot_line, line={"color": INK, "width": 5}, opacity=0.35) for _ in range(4)]  # 4-7: whiskers
     shapes.append({"type": "line", "xref": "x", "yref": "paper", "x0": xt(statement, offset_ms),
@@ -308,16 +325,16 @@ def figure(sym, about, data, answers, offset_ms, on_air, u, statement):
                    "x1": xt(on_air[1], offset_ms), "y0": 0, "y1": 1, "line": {"width": 0},
                    "fillcolor": "rgba(136,135,128,0.05)", "layer": "below"})
     notes = [{"text": CHART_LABEL, "xref": "paper", "yref": "paper", "x": 0, "y": 1.0, "xanchor": "left",
-              "yanchor": "bottom", "showarrow": False, "font": {"size": 11, "color": "#5F5E5A"}}]
+              "yanchor": "bottom", "xshift": -50, "showarrow": False, "font": {"size": 10, "color": "#5F5E5A"}}]
     notes += [{"text": "", "xref": "x", "yref": "y", "axref": "x", "ayref": "y", "x": x_air[0], "y": y_air[0],
                "ax": x_air[0], "ay": y_air[0], "visible": False, "showarrow": True, "arrowhead": 2, "arrowsize": 1,
-               "arrowwidth": 1.4, "arrowcolor": INK, "font": {"size": 11, "color": INK}, "yanchor": "bottom"}
+               "arrowwidth": 1.4, "arrowcolor": INK, "font": {"size": 10, "color": INK}, "yanchor": "bottom"}
               for _ in range(4)]  # 1-4: arrows from the price at the first word to the price at t0 + h
     notes.append({"text": f"first word ±{u:.2f} s", "xref": "x", "yref": "paper", "x": x_air[0], "y": 0,
                   "yanchor": "bottom", "xanchor": "left", "showarrow": False, "visible": False,
                   "font": {"size": 10, "color": "#534AB7"}})  # 5
-    notes.append({"text": "2:00 PM: FOMC statement (before this audio)", "xref": "x", "yref": "paper",
-                  "x": xt(statement, offset_ms), "y": 1, "yanchor": "top", "xanchor": "left", "showarrow": False,
+    notes.append({"text": "FOMC statement, 2:00 PM", "xref": "x", "yref": "paper", "x": xt(statement, offset_ms),
+                  "y": 0.9, "yanchor": "top", "xanchor": "left", "showarrow": False,
                   "font": {"size": 10, "color": "#888780"}})
     for a in answers:
         shapes.append({"type": "rect", "xref": "x", "yref": "paper", "x0": xt(a["t0_ns"], offset_ms),
@@ -326,46 +343,52 @@ def figure(sym, about, data, answers, offset_ms, on_air, u, statement):
         notes.append({"text": a["chip"] if a["kind"] != "answer" else f"A{a['chip']}", "xref": "x", "yref": "paper",
                       "x": xt(a["t0_ns"], offset_ms), "y": 1, "yanchor": "top", "xanchor": "left",
                       "showarrow": False, "font": {"size": 9, "color": "#0F6E56"}})
+    clear = {f"shapes[{k}].visible": False for k in range(1, SLOT_SHAPES)}
+    clear |= {f"annotations[{k}].visible": False for k in range(1, SLOT_NOTES)}
+    labels = range(SLOT_NOTES + 1, len(notes))  # the answer tags: readable over the press conference, a blur all afternoon
     name = about.split(":")[0]  # the fund's name; the description is in the explainer
     title = f"<b>{html.escape(sym)}</b>" + (f" · {html.escape(name)}" if name else "")
+    when = "%{x|%-I:%M:%S.%L %p}"
     return {
         "data": [
             {"type": "scattergl", "mode": "lines", "x": ax, "y": ay, "line": {"width": 0, "shape": "hv"},
-             "hoverinfo": "skip", "showlegend": False, "name": "IEX ask"},
+             "hoverinfo": "skip", "name": "IEX ask"},
             {"type": "scattergl", "mode": "lines", "x": bx, "y": by, "line": {"width": 0, "shape": "hv"},
              "fill": "tonexty", "fillcolor": "rgba(136,135,128,0.22)", "hoverinfo": "skip", "name": "IEX bid–ask"},
             {"type": "scattergl", "mode": "lines", "x": mx, "y": my, "line": {"color": INK, "width": 1.6, "shape": "hv"},
-             "name": "IEX quote midpoint", "hovertemplate": "midpoint $%{y:.3f}<extra></extra>"},
+             "name": "IEX quote midpoint", "hovertemplate": f"{when}<br>midpoint $%{{y:.3f}}<extra></extra>"},
             {"type": "scattergl", "mode": "markers", "x": xts(t.ts_utc_ns, offset_ms),
              "y": [round(float(p), 4) for p in t.price], "customdata": [int(s) for s in t["size"]],
-             "marker": {"size": 4, "color": "#378ADD", "opacity": 0.55}, "name": "IEX trades (round lots)",
-             "hovertemplate": "trade $%{y:.2f} × %{customdata} sh<extra></extra>"},
+             "marker": {"size": 4, "color": "#378ADD", "opacity": 0.55}, "name": "IEX trades (odd lots left out)",
+             "hovertemplate": f"{when}<br>trade $%{{y:.3f}} × %{{customdata}} sh<extra></extra>"},
         ],
         "layout": {
             "title": {"text": title, "x": 0, "xanchor": "left", "y": 0.985, "yanchor": "top", "font": {"size": 13}},
-            "height": 340, "margin": {"l": 56, "r": 12, "t": 64, "b": 40}, "hovermode": "closest",
+            "height": 340, "margin": {"l": 56, "r": 12, "t": 52, "b": 58}, "hovermode": "closest",
+            "showlegend": False,  # the legend is HTML under the chart, so it wraps on a phone
             "plot_bgcolor": "#ffffff", "paper_bgcolor": "#ffffff",
-            "xaxis": {"type": "date", "range": x_air, "tickformat": "%-I:%M %p",
-                      "hoverformat": "%-I:%M:%S.%L %p", "title": {"text": "Time (ET), as aired on TV", "font": {"size": 11}},
-                      "showgrid": False},
+            "xaxis": {"type": "date", "range": x_air, "showgrid": False, "hoverformat": "%-I:%M:%S.%L %p",
+                      "tickformatstops": [{"dtickrange": [None, 60_000], "value": "%-I:%M:%S"},
+                                          {"dtickrange": [60_000, None], "value": "%-I:%M %p"}]},
             "yaxis": {"range": y_air, "tickprefix": "$", "tickformat": ".2f", "gridcolor": "#EEEDE8"},
-            "legend": {"orientation": "h", "x": 1, "xanchor": "right", "y": 1.2, "yanchor": "bottom",
-                       "font": {"size": 10}},
             "shapes": shapes, "annotations": notes,
-            "updatemenus": [{"type": "buttons", "direction": "right", "x": 0, "xanchor": "left", "y": -0.2,
+            "updatemenus": [{"type": "buttons", "direction": "right", "x": 0, "xanchor": "left", "y": -0.16,
                              "yanchor": "top", "showactive": False, "pad": {"t": 0}, "font": {"size": 10},
                              "buttons": [{"label": "Press conference", "method": "relayout",
-                                          "args": [{"xaxis.range": x_air, "yaxis.range": y_air}]},
+                                          "args": [{"xaxis.range": x_air, "yaxis.range": y_air, **clear,
+                                                    **{f"annotations[{k}].visible": True for k in labels}}]},
                                          {"label": "Whole afternoon", "method": "relayout",
-                                          "args": [{"xaxis.range": x_all, "yaxis.range": y_all}]}]}],
+                                          "args": [{"xaxis.range": x_all, "yaxis.range": y_all, **clear,
+                                                    **{f"annotations[{k}].visible": False for k in labels}}]}]}],
         },
-        "config": {"displaylogo": False, "responsive": True, "scrollZoom": False,
-                   "modeBarButtonsToRemove": ["lasso2d", "select2d"]},
+        "config": {"displaylogo": False, "responsive": True, "scrollZoom": False, "displayModeBar": False,
+                   "doubleClick": "reset"},
     }
 
 
-def patch(rows, answer, data, offset_ms, u, intos):
-    """The Plotly.relayout keys (dotted paths only) that show one answer on one chart."""
+def patch(rows, answer, data, offset_ms, u, intos, n_labels):
+    """The Plotly.relayout keys (dotted paths only) that show one answer on one chart; it also turns the answer tags
+    back on after the 'Whole afternoon' button hid them."""
     t0, end = answer["t0_ns"], answer["end_ns"]
     q = data["quotes"]
     lo_ns, hi_ns = t0 - 15 * NS, t0 + 135 * NS
@@ -379,10 +402,10 @@ def patch(rows, answer, data, offset_ms, u, intos):
         y0, y1 = mid - 0.05, mid + 0.05
     x = lambda ns: xt(ns, offset_ms)  # noqa: E731
     p = {"xaxis.range": [x(lo_ns), x(hi_ns)], "yaxis.range": [round(y0, 4), round(y1, 4)],
-         "shapes[1].x0": x(t0), "shapes[1].x1": x(end), "shapes[1].y0": y0, "shapes[1].y1": y1, "shapes[1].visible": True,
-         "shapes[2].x0": x(t0 - round(u * NS)), "shapes[2].x1": x(t0 + round(u * NS)), "shapes[2].y0": y0,
-         "shapes[2].y1": y1, "shapes[2].visible": True,
+         "shapes[1].x0": x(t0), "shapes[1].x1": x(end), "shapes[1].visible": True,
+         "shapes[2].x0": x(t0 - round(u * NS)), "shapes[2].x1": x(t0 + round(u * NS)), "shapes[2].visible": True,
          "annotations[5].x": x(t0 + round(u * NS)), "annotations[5].visible": True}
+    p |= {f"annotations[{k}].visible": True for k in range(SLOT_NOTES + 1, SLOT_NOTES + 1 + n_labels)}  # answer tags
     base = ok[0]["base_mid"] if ok else None
     if base is not None:
         p |= {"shapes[3].x0": x(t0), "shapes[3].x1": x(t0 + max(int(r["h_s"]) for r in rows) * NS),
@@ -404,6 +427,8 @@ def patch(rows, answer, data, offset_ms, u, intos):
               f"annotations[{1 + k}].x": xh, f"annotations[{1 + k}].y": r["end_mid"],
               f"annotations[{1 + k}].ax": xh, f"annotations[{1 + k}].ay": r["base_mid"],
               f"annotations[{1 + k}].text": f"{signed(r['move_c'])}¢" + (" (too short)" if "mv-grey" in cls else ""),
+              # the label sits at the arrow's tail: put it on the side away from the arrow so it doesn't hide it
+              f"annotations[{1 + k}].yanchor": "top" if r["end_mid"] > r["base_mid"] else "bottom",
               f"annotations[{1 + k}].arrowcolor": color, f"annotations[{1 + k}].font.color": color,
               f"annotations[{1 + k}].visible": True}
     return p
@@ -455,17 +480,24 @@ def build_model(date, symbols):
         for a in answers:
             rows = [dict(r._asdict(), tip=tip(r._asdict()) if not r.reason else "")
                     for r in m[m.turn == a["turn"]].sort_values("h_s").itertuples(index=False)]
-            intos = [runs_into(a["t0_ns"] + int(r["h_s"]) * NS, turn_start_ns, turn_ids, names, on_air[1]) for r in rows]
+            intos = [runs_into(a["t0_ns"] + int(r["h_s"]) * NS, a["turn"], turn_start_ns, turn_ids, names, on_air[1])
+                     for r in rows]
             note = (f"The broadcast ended at {et(on_air[1])}; windows that end after it also cover trading after the "
                     "press conference." if a["kind"] == "closing" else "")
             cards[a["turn"]] = moves_card(sym, about, rows, intos, u, note)
-            patches[a["turn"]] = patch(rows, a, data, offset, u, intos)
-        counts = (f"Of {len(m)} {sym} moves: {int(m.crosses_next_turn.sum())} run into a later turn, "
-                  f"{int(m.wide.sum())} had a wide quote, {int(m.stale.sum())} a stale quote, "
-                  f"{int(m.below_anchor_resolution.sum())} too short to time; "
-                  f"{int((~((m.move_lo_c > 0) | (m.move_hi_c < 0))).sum())} could be zero over the clock range.")
-        model["symbols"][sym] = {"about": about, "figure": figure(sym, about, data, answers, offset, on_air, u, statement),
-                                 "cards": cards, "patches": patches, "counts": counts}
+            patches[a["turn"]] = patch(rows, a, data, offset, u, intos, len(answers))
+        priced = m[m.reason == ""]
+        zero = sum(direction(r) == "could be zero" for r in priced.to_dict("records"))
+        counts = (f"Of {len(m)} {sym} moves: {int(priced.crosses_next_turn.sum())} run into a later turn, "
+                  f"{int(priced.wide.sum())} had a wide quote, {int(priced.stale.sum())} a stale quote, "
+                  f"{int(priced.below_anchor_resolution.sum())} too short to time; {zero} could be zero over the clock "
+                  "range" + (f"; {len(m) - len(priced)} have no price." if len(priced) < len(m) else "."))
+        mids = (data["quotes"].bid + data["quotes"].ask) / 2
+        held = data["quotes"].ts_utc_ns.between(*on_air)
+        price = float(mids[held].mean()) if held.any() else float("nan")
+        model["symbols"][sym] = {"about": about, "price": price, "cards": cards, "patches": patches, "counts": counts,
+                                 "figure": figure(sym, about, data, answers, offset, on_air, u, statement,
+                                                  config.window_ns(date))}
     return model
 
 
@@ -523,8 +555,12 @@ color:#444441;margin-bottom:12px}
 .ft-cite{font-size:11px;color:#888780;margin:2px 4px}.ft-cite a,.ft-foot a{color:#185FA5}
 .ft-counts{font-size:12px;color:#5F5E5A;margin:2px 0 10px}
 .ft-foot{font-size:11.5px;color:#888780;border-top:1px solid #E5E3DC;padding-top:8px;margin-top:12px}
+.ft-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:#5F5E5A;margin:0 4px 2px}
+.ft-legend .lg{display:inline-flex;align-items:center;gap:4px}.ft-legend .sw{display:inline-block;width:12px}
 @media (max-width:1000px){.ft-page{height:auto}.ft-grid{display:block}.ft-col{overflow:visible}
-.ft-col+.ft-col{border-left:0}}
+.ft-col+.ft-col{border-left:0}.ft-top{position:sticky;top:0;z-index:10}
+.ft-explain dl{grid-template-columns:80px 1fr}.mv-grid{grid-template-columns:minmax(0,1fr)}
+.mv-head,.mv-row{grid-template-columns:46px 66px minmax(0,1fr) 70px;gap:6px}}
 """
 
 EXAMPLE_ROWS = [  # labelled examples of every state, drawn by the real renderer (Sep 16 has no greyed or stale moves)
@@ -544,18 +580,34 @@ EXAMPLE_ROWS = [  # labelled examples of every state, drawn by the real renderer
 def explainer(m):
     u = m["u"]
     abouts = "".join(f"<dt>{html.escape(s)}</dt><dd>{html.escape(v['about'] or s)}</dd>" for s, v in m["symbols"].items())
-    rows, _ = moves_rows_html(EXAMPLE_ROWS, ["", "", "", "runs into Question 5", ""], u)
+    rows, lines = moves_rows_html(EXAMPLE_ROWS, ["", "", "", "runs into Question 5", ""], u)
+    notes = "".join(f'<div class="mv-line">{html.escape(x)}</div>' for x in lines)
+    per_cent = " and ".join(f"{100 / v['price']:.1f} bp of {html.escape(s)}'s price (${v['price']:.0f})"
+                            for s, v in m["symbols"].items() if v["price"] == v["price"])  # NaN-safe
     return f"""<details open class="ft-explain"><summary>How to read this page</summary><dl>{abouts}
 <dt>Bid / ask</dt><dd>The best prices to sell / buy on IEX right now; the gap between them is the spread.</dd>
 <dt>Midpoint</dt><dd>Halfway between bid and ask: the dark line. With a 1-cent spread it moves in half-cent steps.</dd>
-<dt>1 cent</dt><dd>About 1.2 basis points (bp) at $81; 1 bp is 1/100 of 1%.</dd>
+<dt>1 cent</dt><dd>About {per_cent}. A basis point (bp) is 1/100 of 1%.</dd>
 <dt>Change</dt><dd>The midpoint 10, 30, 60 and 120 s after the answer's first word aired, minus the midpoint at that word.</dd>
 <dt>±{u:.2f} s</dt><dd>We know when each word aired to about ±{u:.2f} s (from TV networks' on-screen clocks). The
 range is every change you'd get if the word aired anywhere in that window.</dd>
 <dt>Caution</dt><dd>Prices move all afternoon for many reasons. A change after an answer does not show that the answer
 caused it.</dd></dl>
 <div class="ex"><div class="mv-card"><div class="mv-title"><b>Examples, not real data</b> · how each kind of move
-is shown</div>{rows}</div></div></details>"""
+is shown</div>{rows}{notes}</div></div></details>"""
+
+
+def legend(u):
+    """The chart's legend as HTML under the plot, so it wraps on a phone (a Plotly legend covered the title there)."""
+    item = '<span class="lg"><span class="sw" style="{}"></span>{}</span>'
+    return ('<div class="ft-legend">' + "".join(item.format(s, t) for s, t in [
+        (f"height:2px;background:{INK}", "IEX quote midpoint"),
+        ("height:9px;background:rgba(136,135,128,0.35)", "IEX bid–ask"),
+        ("height:6px;width:6px;border-radius:50%;background:#378ADD", "IEX trades (odd lots left out)"),
+        ("height:9px;background:rgba(127,119,221,0.5)", f"first word ±{u:.2f} s"),
+        ("height:12px;width:4px;background:#888780", f"range if the clock is off ±{u:.2f} s"),
+        ("height:9px;background:rgba(29,158,117,0.25)", "the Chair's answers"),
+    ]) + '<span class="lg">Times are ET, as aired.</span></div>')
 
 
 def fed_source(date):
@@ -610,7 +662,7 @@ def root(date):
                     spans = m["spans"][t.turn]
                     if t.turn in by_turn:
                         a = by_turn[t.turn]
-                        meta = f"aired {et(a['t0_ns'])} ET (±{m['u']:.1f} s) · {duration((a['end_ns'] - a['t0_ns']) / NS)}"
+                        meta = f"aired {et(a['t0_ns'])} ET (±{m['u']:.2f} s) · {duration((a['end_ns'] - a['t0_ns']) / NS)}"
                         if a["asker"]:
                             meta += f" · to {html.escape(a['asker'])}"
                         if a["estimated"]:
@@ -632,15 +684,16 @@ def root(date):
             with ui.element("div").classes("ft-col"):
                 header = ui.html('<div class="ft-empty">Click any answer (the Play answer buttons, or the row of '
                                  'numbers above) to hear it from its first word. This panel then shows what each price '
-                                 'did 10, 30, 60 and 120 s later.</div>', sanitize=False).mark("selected")
+                                 'did 10, 30, 60 and 120 s later.</div>', sanitize=False).classes("ft-sel-box").mark(
+                                     "selected")
                 with ui.element("div").classes("mv-grid"):
                     for sym in m["symbols"]:
                         boxes[sym] = ui.html("", sanitize=False).mark(f"moves-{sym}")
                 for sym, s in m["symbols"].items():
                     with ui.element("div").classes("ft-chart"):
                         plots[sym] = ui.plotly(s["figure"]).classes("w-full").mark(f"plot-{sym}")
-                        ui.html(f'<div class="ft-cite"><a href="{IEX_TERMS}" target="_blank" rel="noopener">{IEX_LINE}</a>'
-                                '</div>', sanitize=False)
+                        ui.html(legend(m["u"]) + f'<div class="ft-cite">{CHART_LABEL}. <a href="{IEX_TERMS}" '
+                                f'target="_blank" rel="noopener">{IEX_LINE}</a></div>', sanitize=False)
                     ui.html(f'<div class="ft-counts">{html.escape(s["counts"])}</div>', sanitize=False)
                 ui.html(footer(date), sanitize=False)
 
@@ -663,8 +716,13 @@ def root(date):
         for sym, s in m["symbols"].items():
             boxes[sym].set_content(s["cards"][turn])
             plots[sym].run_plot_method("relayout", s["patches"][turn])
-        if from_rail:
-            ui.run_javascript(f'getHtmlElement({cards[turn].id}).scrollIntoView({{block:"start",behavior:"smooth"}})')
+        # stacked (narrow) layout: show the result, which sits below the transcript; wide layout: a chip click brings
+        # the answer into the transcript column
+        go = '.scrollIntoView({block:"start",behavior:"smooth"})'
+        narrow = (f"const h = getHtmlElement({header.id}), bar = document.querySelector('.ft-top').offsetHeight; "
+                  "window.scrollTo({top: h.getBoundingClientRect().top + scrollY - bar - 8, behavior: 'smooth'});")
+        ui.run_javascript(f"if (window.innerWidth <= 1000) {{ {narrow} }}"  # below the sticky player bar
+                          + (f" else getHtmlElement({cards[turn].id}){go};" if from_rail else ""))
 
     hooks = {"air_t0_ms": m["air0_ns"] / 1e6, "et_offset_ms": m["offset_ms"], "u": m["u"], "audio": audio.id,
              "plots": {sym: p.id for sym, p in plots.items()}}

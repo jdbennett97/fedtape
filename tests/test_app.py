@@ -59,11 +59,25 @@ class Spans(HTMLParser):
 
 def test_word_spans_cover_every_official_token(real_model):
     words = app.pd.read_parquet(config.DERIVED / DATE / "official_words.parquet")
-    p = Spans()
+    p, expected = Spans(), []
     for t in real_model["turns"].itertuples():
         p.feed(real_model["spans"][t.turn])  # word_spans() already raised if any display word mismatched
-    assert len(p.t) <= len(words) and p.t == sorted(p.t)  # document order never goes back in time (Step 6b)
-    assert p.t[0] == round(words.t_audio_start.iloc[0], 2)
+        starts, k = words.loc[words.turn == t.turn, "t_audio_start"].tolist(), 0
+        for w in t.text.split():  # each display word carries the start of its FIRST official token
+            n = len(app.align.normalize(w))
+            if n:
+                expected.append(float(f"{starts[k]:.2f}"))
+                k += n
+    assert p.t == expected and p.t == sorted(p.t)  # and document order never goes back in time (Step 6b)
+    assert "24.86" in real_model["spans"][0]  # '3-3/4' (two tokens) starts at its first token
+
+
+def test_transcript_text_is_escaped():
+    turns = app.pd.DataFrame({"turn": [0], "speaker": ["X"], "role": ["chair"], "text": ["Hello <script>x</script> & co"]})
+    words = app.pd.DataFrame({"turn": [0] * 5, "word": ["hello", "script", "x", "script", "co"],
+                              "t_audio_start": [1.0, 2.0, 2.1, 2.2, 3.0]})
+    out = app.word_spans(turns, words)[0]
+    assert "<script>" not in out and "&lt;script&gt;x&lt;/script&gt;" in out and ">&amp;<" in out
 
 
 def test_answers_labels_and_first_word(real_model):
@@ -82,6 +96,9 @@ def test_x_values_are_new_york_wall_clock(real_model):
     assert app.xt(first, real_model["offset_ms"]) == "2026-09-16T14:30:35.373"  # 18:30:35.373 UTC, EDT
     assert app.et(first) == "2:30:35 PM" and app.utc_clock(first) == "18:30:35.373"
     assert app.et_offset_ms("2026-12-09") == -5 * 3600 * 1000  # EST
+    # integer rounding: through float64 this instant becomes ...35.374 (it can't hold ns since the epoch exactly)
+    assert app.xts([1_789_583_435_373_499_999, 1_789_583_435_373_500_000], 0) == [
+        "2026-09-16T18:30:35.373", "2026-09-16T18:30:35.374"]
 
 
 @pytest.mark.parametrize("kw, cls, pills, keys", [
@@ -110,11 +127,83 @@ def test_flags_on_real_answers(real_model):
         assert allhtml.count(">stale quote<") == int(m.stale.sum())
         assert allhtml.count("mv-grey") == int(m.below_anchor_resolution.sum()) + int((m.reason != "").sum())
         zero = 'pill-grey">could be zero<'  # the flag pill (the direction column says it too)
-        assert allhtml.count(zero) == int((~((m.move_lo_c > 0) | (m.move_hi_c < 0))).sum())
+        exact_zero = (m.move_lo_c == 0) & (m.move_hi_c == 0)
+        assert allhtml.count(zero) == int(((m.move_lo_c <= 0) & (m.move_hi_c >= 0) & ~exact_zero).sum())
+        assert allhtml.count('class="mv-dir">no change<') == int(exact_zero.sum())
         assert allhtml.count('class="mv-row') == len(m)
     if "TLT" in real_model["symbols"]:  # the Sep 16 numbers from Gate 5
         tlt = "".join(real_model["symbols"]["TLT"]["cards"].values())
-        assert (tlt.count(">wide quote<"), tlt.count('pill-grey">could be zero<')) == (2, 22)
+        assert (tlt.count(">wide quote<"), tlt.count('pill-grey">could be zero<'), tlt.count(">no change<")) == (2, 20, 2)
+
+
+def test_runs_into_names_the_turn_that_follows(real_model):
+    cards = real_model["symbols"]["TLT"]["cards"]
+    assert ">runs into Question 8<" in cards[22] and ">runs into Answer 7<" not in cards[22]  # +30 s ends in the pause
+    assert ">runs into Answer 11<" in cards[31]  # Answer 10's +2 min window
+    assert cards[53].count(">after the press conference<") == 4
+
+
+def test_answer_10_card_and_chart(real_model):
+    """The real Sep 16 TLT numbers for Answer 10 (turn 31), checked against moves_TLT.parquet by the Step 5 gate."""
+    s = real_model["symbols"]["TLT"]
+    card, p = html.unescape(s["cards"][31]), s["patches"][31]
+    assert "price at first word $81.335 (IEX midpoint)" in card
+    for piece in ("+10 s", "−1.5¢", "−1.8 bp", "−3.0 to −1.0¢", ">down<", ">wide quote<",
+                  "+2 min", "−8.0¢", "−9.0 to −7.5¢"):
+        assert piece in card, piece
+    assert "1 min after the first word aired, TLT's midpoint was 7.0 cents (8.6 bp) lower" in card
+    t0, off = real_model["answers"][10]["t0_ns"], real_model["offset_ms"]
+    assert p["xaxis.range"] == [app.xt(t0 - 15 * app.NS, off), app.xt(t0 + 135 * app.NS, off)]
+    assert p["shapes[1].x0"] == app.xt(t0, off) == "2026-09-16T14:48:16.173"
+    assert (p["shapes[4].y0"], p["shapes[4].y1"]) == pytest.approx((81.335 - 0.030, 81.335 - 0.010))  # +10 s range
+    assert (p["annotations[1].ay"], p["annotations[1].y"]) == pytest.approx((81.335, 81.320))  # arrow base -> end
+    assert p["annotations[1].yanchor"] == "bottom" and p["shapes[4].line.color"] == app.AMBER  # down move; flagged
+    assert p["shapes[5].line.color"] == app.INK  # +30 s: nothing flagged
+
+
+def test_chart_series_are_the_exact_quotes_and_eligible_trades(real_model):
+    for sym, src in instruments.INSTRUMENTS.items():
+        data = app.load_symbol(DATE, sym, src)
+        q, fig = data["quotes"], real_model["symbols"][sym]["figure"]
+        ask, bid, mid, trades = fig["data"]
+        for trace, values in ((mid, (q.bid + q.ask) / 2), (bid, q.bid), (ask, q.ask)):
+            v = values.round(4).tolist()  # expected steps: every change point of the valid quotes, plus the last
+            keep = [i for i in range(len(v)) if i == 0 or v[i] != v[i - 1] or i == len(v) - 1]
+            assert trace["y"] == [v[i] for i in keep], (sym, trace["name"])
+            assert trace["x"] == app.xts(q.ts_utc_ns.to_numpy()[keep], real_model["offset_ms"]), (sym, trace["name"])
+        raw = bars.READERS[src].trades(sym, DATE)
+        assert len(trades["x"]) == int(bars.price_eligible(raw).sum())  # odd lots left out
+
+
+def test_greyed_and_flagged_look():
+    """Gate 6a-2 is about looks: the CSS that greys and flags rows, and the chart colours, must exist."""
+    assert ".mv-row.mv-grey{opacity:.45}" in app.CSS and ".mv-row.mv-flag{border-left-color:#EF9F27}" in app.CSS
+    rows = [row(h_s=2, below_anchor_resolution=True), row(h_s=10, wide=True), row(h_s=30, stale=True), row(h_s=60)]
+    data = {"quotes": app.pd.DataFrame({"ts_utc_ns": [0], "bid": [80.99], "ask": [81.0]})}
+    a = {"t0_ns": 10**18, "end_ns": 10**18 + 5 * app.NS}
+    p = app.patch(rows, a, data, 0, 1.451, ["", "", "", ""], 0)
+    assert [p[f"shapes[{4 + k}].line.color"] for k in range(4)] == [app.GREY, app.AMBER, app.AMBER, app.INK]
+    assert p["annotations[1].text"].endswith("(too short)")
+
+
+def test_exact_zero_and_missing_moves():
+    assert app.direction(row(move_c=0.0, move_lo_c=0.0, move_hi_c=0.0)) == "no change"
+    assert app.move_view(row(move_c=0.0, move_lo_c=0.0, move_hi_c=0.0), "", 1.451)[1] == []  # not 'could be zero'
+    c, p, k = app.move_view(row(reason="no valid quote at or before t0", wide=True, stale=True), "", 1.451)
+    assert (c, p, k) == ("mv-row mv-grey", [("grey", "no valid quote at or before t0")], ["missing"])
+
+
+def test_gate7_wording_is_exact(real_model):
+    """Pinned here as literals: comparing the page with app.py's own constants would pass a reworded constant."""
+    assert app.IEX_LINE == ("Data provided for free by IEX. By accessing or using IEX Historical Data, you agree to "
+                            "the IEX Historical Data Terms of Use.")
+    assert app.IEX_TERMS == "https://www.iex.io/legal/hist-data-terms"
+    assert app.CHART_LABEL == "IEX-only prices: IEX quote midpoint (line), IEX trades (dots)"
+    foot = app.footer(DATE)
+    assert "Not investment advice." in foot
+    assert ('<a href="https://www.federalreserve.gov/mediacenter/files/FOMCpresconf20260916.pdf" target="_blank" '
+            'rel="noopener">Transcript and audio: Board of Governors of the Federal Reserve System, public domain.</a>') in foot
+    assert f'<a href="{app.IEX_TERMS}" target="_blank" rel="noopener">{app.IEX_LINE}</a>' in foot
 
 
 def test_read_it_as():
@@ -143,7 +232,14 @@ def test_figure_contract(real_model):
                 assert re.fullmatch(r"(xaxis|yaxis)\.range|(shapes|annotations)\[(\d+)\]\.[a-z0-9.]+", k), k
                 idx = re.search(r"\[(\d+)\]", k)
                 if idx:
-                    assert int(idx.group(1)) < (app.SLOT_SHAPES if k.startswith("shapes") else app.SLOT_NOTES), k
+                    i = int(idx.group(1))
+                    assert i > 0, f"{k}: shapes[0] is Step 6b's cursor and annotations[0] the Gate 7 label"
+                    tag = k.startswith("annotations") and k.endswith(".visible") and i > app.SLOT_NOTES  # answer tags
+                    assert tag or i < (app.SLOT_SHAPES if k.startswith("shapes") else app.SLOT_NOTES), k
+        for button in fig["layout"]["updatemenus"][0]["buttons"]:  # zooming out clears the answer's own marks
+            args = button["args"][0]
+            assert all(args[f"shapes[{k}].visible"] is False for k in range(1, app.SLOT_SHAPES))
+            assert all(args[f"annotations[{k}].visible"] is False for k in range(1, app.SLOT_NOTES))
 
 
 def test_examples_show_every_state(real_model):
@@ -165,7 +261,8 @@ def test_source_rules():
     assert "ui.audio(AUDIO_URL)" in SRC  # a URL string: ui.audio(Path) makes a route NiceGUI deletes when a tab closes
 
 
-def test_stale_moves_file_fails_loudly(tmp_path, monkeypatch, real_model):
+@pytest.mark.parametrize("shift_ms", [2, 2000])
+def test_stale_moves_file_fails_loudly(tmp_path, monkeypatch, real_model, shift_ms):
     src = config.DERIVED / DATE
     dst = tmp_path / DATE
     dst.mkdir()
@@ -173,7 +270,7 @@ def test_stale_moves_file_fails_loudly(tmp_path, monkeypatch, real_model):
               "quotes_TLT_iex.parquet"):
         shutil.copy(src / f, dst / f)
     m = app.pd.read_parquet(src / "moves_TLT.parquet")
-    m["t0"] = m["t0"] + app.pd.Timedelta(seconds=2)  # as if built from an older anchor
+    m["t0"] = m["t0"] + app.pd.Timedelta(milliseconds=shift_ms)  # as if built from an older anchor or words
     m.to_parquet(dst / "moves_TLT.parquet", index=False)
     monkeypatch.setattr(config, "DERIVED", tmp_path)
     with pytest.raises(ValueError, match="re-run `uv run python bars.py`"):
@@ -223,10 +320,18 @@ async def test_every_answer_seeks_then_plays(user, real_model):
             if msg[1] == "update":
                 updated = {int(k) for k in msg[2] if str(k).isdigit()}  # element ids (the message also has '_id')
                 assert not plots & updated, "a plot element was updated (the figure would be resent)"
-        for sym in real_model["symbols"]:
+        for sym, s in real_model["symbols"].items():
             box = user.find(marker=f"moves-{sym}").elements.pop()
-            assert box.content == real_model["symbols"][sym]["cards"][a["turn"]]
-    await user.should_see(marker="now")
+            assert box.content == s["cards"][a["turn"]]
+            plot = user.find(marker=f"plot-{sym}").elements.pop()
+            relayout = [c for c in codes if f"({plot.id}," in c and "relayout" in c]
+            assert len(relayout) == 1 and all(x in relayout[0] for x in s["patches"][a["turn"]]["xaxis.range"])
+        now = user.find(marker="now").elements.pop().content
+        head = user.find(marker="selected").elements.pop().content
+        assert a["label"] in now and app.utc_clock(a["t0_ns"]) in now and app.et(a["t0_ns"]) in now
+        assert a["label"] in head and f"{app.clock(a['t_start'])} into the recording" in head
+        selected = [e for e in user.find(marker=f"card-{a['turn']}").elements][0]
+        assert "selected" in selected.classes
 
 
 @pytest.mark.anyio
@@ -251,6 +356,11 @@ async def test_page_references_only_local_assets(user, real_model):
     links = {app.IEX_TERMS, app.fed_source(DATE)}  # ordinary <a href> links a reader may click, never fetched
     external = sorted(u for u in urls - links if u.startswith(("http://", "https://", "//")))
     assert not external, external
+    stray = set(re.findall(r"https?://[^\s\"'<>)\\]+", page)) - links  # anywhere: scripts, styles, figure JSON
+    assert not stray, stray
+    hooks = json.loads(re.search(r"window\.FT = (\{.*?\});</script>", page).group(1))  # Step 6b's handler reads these
+    assert set(hooks["plots"]) == set(real_model["symbols"]) and hooks["u"] == real_model["u"]
+    assert hooks["et_offset_ms"] == real_model["offset_ms"] and hooks["air_t0_ms"] == real_model["air0_ns"] / 1e6
     for u in sorted(urls):
         if u.startswith("/_nicegui/") and not u.endswith("/"):
             assert (await user.http_client.get(u)).status_code == 200, u
@@ -260,10 +370,10 @@ async def test_page_references_only_local_assets(user, real_model):
 
 @pytest.mark.anyio
 async def test_audio_is_served_with_range_requests(user):
-    app.setup(DATE)
     wav = config.RAW / DATE / "audio.wav"
     if not wav.exists():
-        pytest.skip("no audio.wav")
+        pytest.skip("no audio.wav")  # before setup(), which needs the file
+    app.setup(DATE)
     r = await user.http_client.get(app.AUDIO_URL, headers={"Range": "bytes=1000000-1000099"})
     assert r.status_code == 206 and r.headers["content-range"] == f"bytes 1000000-1000099/{wav.stat().st_size}"
     with open(wav, "rb") as f:
