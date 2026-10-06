@@ -21,6 +21,7 @@ import config
 
 NODE = shutil.which("node")
 SYNC = Path(app.__file__).with_name("sync.js")
+PAGE = Path(__file__).with_name("sync_page.js")  # the fake page for sync.js's browser half
 pytestmark = pytest.mark.skipif(NODE is None, reason="node not installed")
 
 # Runs {name: [args, ...]} through the exported helpers; an argument {"$": key} stands for refs[key] (big arrays go once)
@@ -102,10 +103,22 @@ def test_word_at_matches_a_binary_search(real_model):
         assert (k == -1 or ts[k] <= t) and (k + 1 == len(ts) or t < ts[k + 1])
 
 
+def test_et_clock_matches_python_at_every_hour():
+    """Sep 16 only covers 2:30-3:00 PM, so noon, midnight, AM and one-digit minutes are checked here."""
+    off = app.et_offset_ms("2026-09-16")
+    base = 1_789_516_800_000  # 2026-09-16T00:00:00Z
+    ms = [base + h * 3_600_000 + m * 60_000 + 7_000 for h in range(24) for m in (0, 5, 59)]
+    out = run({"etClock": [[x + off] for x in ms], "utcClock": [[x] for x in ms]})
+    assert out["etClock"] == [app.et(x * 10**6) for x in ms]
+    assert out["utcClock"] == [app.utc_clock(x * 10**6) for x in ms]
+
+
 def test_parse_wall_reads_what_plotly_writes():
     cases = {
         "2026-09-16T14:40:05.113": "2026-09-16T14:40:05.113",
         "2026-09-16 14:40:05.1134": "2026-09-16T14:40:05.113",  # Plotly's own range strings: a space, 4 digits
+        "2026-09-16 14:40:05.1136": "2026-09-16T14:40:05.114",  # rounded, not cut
+        "2026-09-16 14:40:05.9996": "2026-09-16T14:40:06.000",
         "2026-09-16 14:40:05.1": "2026-09-16T14:40:05.100",
         "2026-09-16 14:40:05": "2026-09-16T14:40:05.000",
         "2026-09-16 14:40": "2026-09-16T14:40:00.000",
@@ -125,9 +138,49 @@ def test_turn_page():
         ((r0, r1, r1 - 500, r1 - 200, True), None),  # still inside
         ((r0, r1, None, r1 + 300, True), None),  # no cursor before
         ((r1, r0, r0 - 10, r0 + 10, True), None),  # a backwards range
+        ((r0, r1, r1 - 200, r1, True), None),  # exactly on the edge: still in view
+        ((r0, r1, r1, r1 + 300, True), [r1 + 300 - 15_000, r1 + 300 + 135_000]),  # from the edge to past it: turn
     ]
     out = run({"turnPage": [list(a) for a, _ in cases]})["turnPage"]
     assert out == [w for _, w in cases]
+
+
+def test_is_playback():
+    """Playback, not a seek: the audio clock moved forward by at most 2 s since the previous tick, with no seek under
+    way. A long pause between words is still playback (the clock moves a frame at a time through it)."""
+    cases = [
+        ((10.0, 10.016, False), True), ((10.0, 12.0, False), True), ((10.0, 12.01, False), False),  # 2 s at most
+        ((10.0, 9.9, False), False),  # backwards: a seek
+        ((10.0, 10.016, True), False),  # media.seeking is set the moment currentTime is, before the 'seeking' event
+        ((None, 10.0, False), False),  # the first tick after load or a seek
+        ((10.0, 10.0, False), True),  # paused or stalled
+    ]
+    assert run({"isPlayback": [list(a) for a, _ in cases]})["isPlayback"] == [w for _, w in cases]
+
+
+def test_upper_bound_and_y_range_at_exact_quote_times():
+    xs = ["2026-09-16T14:00:00.000", "2026-09-16T14:00:01.000", "2026-09-16T14:00:01.000", "2026-09-16T14:00:02.000"]
+    probes = ["2026-09-16T13:59:59.999", xs[0], xs[1], xs[3], "2026-09-16T14:00:03.000"]
+    assert run({"upperBound": [[xs, p] for p in probes]})["upperBound"] == [0, 1, 3, 4, 4]
+    # a view starting exactly at a quote change uses the quote standing then (the last of two in that ms), not the one
+    # before; one ending exactly at the last change includes it
+    ask = {"x": xs, "y": [81.10, 81.05, 81.06, 81.20]}
+    bid = {"x": xs, "y": [80.50, 81.00, 81.01, 81.15]}
+    out = run({"yRange": [[ask, bid, xs[1], xs[3], 0.015, 0.1], [ask, bid, xs[1], xs[2], 0.015, 0.1]]})["yRange"]
+    assert out == [[80.995, 81.215], [80.985, 81.085]]
+
+
+def test_page_turn_refits_the_price_axis_exactly_as_an_answer_view_does():
+    """yRange over the chart's step lines equals app.patch's y range over the same view, to the last digit."""
+    t0, off = 1_789_583_421_913 * 10**6, -14_400_000
+    q = app.pd.DataFrame({"ts_utc_ns": [t0 - 20 * app.NS, t0 + 10 * app.NS, t0 + 30 * app.NS, t0 + 140 * app.NS],
+                          "bid": [80.90, 81.00, 80.95, 79.0], "ask": [81.00, 81.10, 81.03, 79.5]})
+    p = app.patch([], {"t0_ns": t0, "end_ns": t0 + 30 * app.NS}, {"quotes": q}, off, 1.451, [], 0)
+    bx, by = app.steps(q.ts_utc_ns, q.bid, off)
+    ax, ay = app.steps(q.ts_utc_ns, q.ask, off)
+    x0, x1 = p["xaxis.range"]
+    got = run({"yRange": [[{"x": ax, "y": ay}, {"x": bx, "y": by}, x0, x1, app.Y_PAD, app.Y_MIN_SPAN]]})["yRange"][0]
+    assert got == p["yaxis.range"] == [80.885, 81.115]  # the quote after the view (t0 + 140 s) is left out
 
 
 def test_y_range_after_turning_the_page_matches_python(real_model):
@@ -163,3 +216,122 @@ def test_y_range_without_prices_is_none():
     empty = {"x": [], "y": []}
     assert run({"yRange": [[empty, empty, "2026-09-16T14:00:00.000", "2026-09-16T14:01:00.000", 0.015, 0.1]]}) == {
         "yRange": [None]}
+
+
+# ---------------------------------------------------------------- the browser half, on a fake page (sync_page.js)
+
+AIR_MS, OFF, U = 1_789_583_421_913, app.et_offset_ms(config.DATE), 1.451
+# 40 words half a second apart, a 3 s pause after word 29, and "1.001", whose float * 1000 is 1000.999..., so a floor
+# would print it 1 ms early
+TS = ["0.500", "1.001"] + [f"{1.5 + 0.5 * i:.3f}" for i in range(28)] + [f"{18.0 + 0.5 * i:.3f}" for i in range(10)]
+LABELS = ["Opening statement"] * 10 + ["Question 1 · JANE DOE"] * 10 + ["Answer 1"] * 20
+J, GAP, FAR = 24, 29, 34  # the page turns between words J and J + 1; GAP + 1 follows a 3 s pause; FAR is 7.5 s after J
+PAGE_FT = {"air_t0_ms": AIR_MS, "et_offset_ms": OFF, "u": U, "u_text": f"±{U:.2f} s", "audio": 5, "now": 6,
+           "plots": {"TLT": 7, "IEF": 8}, "band": list(app.BAND), "y_pad": app.Y_PAD, "y_min": app.Y_MIN_SPAN,
+           "narrow": app.NARROW}
+
+
+def word_utc_ns(k):
+    return (AIR_MS + round(float(TS[k]) * 1000)) * 10**6
+
+
+def word_wall_ms(k):
+    return AIR_MS + round(float(TS[k]) * 1000) + OFF
+
+
+def iso(wall_ms):
+    return app.xts([(wall_ms - OFF) * 10**6], OFF)[0]
+
+
+RANGE = (word_wall_ms(0) - 1000, word_wall_ms(J) + 250)  # its right edge falls between words J and J + 1
+GAP_RANGE = (word_wall_ms(GAP) + 1500 - 150_000, word_wall_ms(GAP) + 1500)  # its right edge falls inside the pause
+
+
+@pytest.fixture(scope="module")
+def page():
+    assert float(TS[GAP + 1]) - float(TS[GAP]) == 3.0
+    band = [{"x": [iso(word_wall_ms(0) - 5000)], "y": [81.01]}, {"x": [iso(word_wall_ms(0) - 5000)], "y": [81.0]}]
+    stdin = {"ft": PAGE_FT, "words": [{"t": t, "label": lab} for t, lab in zip(TS, LABELS)],
+             "range": [iso(r) for r in RANGE], "gap_range": [iso(r) for r in GAP_RANGE], "band": band,
+             "j": J, "gap": GAP, "far": FAR}
+    r = subprocess.run([NODE, str(PAGE), str(SYNC)], input=json.dumps(stdin),
+                       capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def turned_page(wall_ms, rng):
+    lead = (rng[1] - rng[0]) / 10
+    return [iso(wall_ms - lead), iso(wall_ms - lead + (rng[1] - rng[0]))]
+
+
+def test_page_load_hides_the_cursors_and_empties_the_now_line(page):
+    assert page["load"]["now"] == "Now: —"
+    assert page["load"]["last"] == [{"shapes[0].visible": False}] * 2  # shapes[0] only: never annotations[0]
+
+
+def test_page_every_paused_seek_shows_that_word(page):
+    """Gate 6b-1 on the fake page: the highlight, the Now line and both cursors for every word, and never a page turn."""
+    for k, s in enumerate(page["seeks"]):
+        assert s["lit"] == [k], k
+        assert s["now"] == (f"Now: {LABELS[k]} · {app.et(word_utc_ns(k))} ET ±1.45 s · "
+                            f"{app.utc_clock(word_utc_ns(k))} UTC"), k
+        assert s["x"] == [iso(word_wall_ms(k))] * 2 and s["visible"] == [True, True], k
+        assert not s["turned"], k
+
+
+def test_page_a_seek_a_hair_short_of_a_word_still_lights_it(page):
+    s = page["slack"]
+    assert s["half_ms_short"] == [s["first"]] and s["three_ms_short"] == [s["first"] - 1]
+
+
+def test_page_playback_turns_the_page_and_the_loop_stops_on_pause(page):
+    want = turned_page(word_wall_ms(J + 1), RANGE)
+    assert page["turn"]["ranges"] == [want, want]
+    assert page["turn"]["y"] == [[80.955, 81.055]] * 2  # refitted from the bid/ask lines, padded as app.patch pads
+    assert page["loop_stops"] == 0
+
+
+def test_page_turns_when_the_edge_falls_in_a_pause_between_words(page):
+    """Review finding 2026-10-06: judged by the gap between word starts, a 3 s pause looked like a seek, the page
+    didn't turn, and the cursor stayed off the chart for good."""
+    want = turned_page(word_wall_ms(GAP + 1), GAP_RANGE)
+    assert page["gap_turn"]["ranges"] == [want, want]
+    assert page["gap_turn"]["cursor"] == [iso(word_wall_ms(GAP + 1))] * 2
+
+
+def test_page_seeks_and_jumps_never_turn_the_page(page):
+    assert page["no_turn_on_seek"] == {"paused_seek": False, "frame_before_seeking_event": False}
+    assert page["no_turn_on_jump"] is False
+
+
+def test_page_follow_and_the_button(page):
+    f = page["follow"]
+    third = round(FAR * 20 - 200 / 3)  # the word a third of the way down the column (20 px lines, 200 px tall)
+    assert f["scrolled_to"] == [third]
+    assert f["after_wheel"] == {"following": False, "pill_hidden": False, "arrow": "↓ Back to the current word"}
+    assert f["arrow_when_above"] == "↑ Back to the current word"  # the reader scrolled past it
+    assert f["arrow_after_word_moves"] == "↓ Back to the current word"  # playback carried the word back below
+    assert f["scrolled_after_wheel"] == 0 and f["paused_pill_hidden"] is True and f["following_after_seek"] is True
+    assert page["seek_aligns_card"] == [20 * 20 - 30]  # Answer 1's card top (30 px above its first word) at the top
+    assert page["button"] == {"following": True, "pill_hidden": True, "scrolls": 2}  # it scrolled back to the word
+
+
+def test_page_only_keys_that_scroll_the_transcript_stop_following(page):
+    """Review findings 2026-10-06: arrows after clicking 'Play answer' scroll the transcript (Quasar leaves focus on
+    the button) and must stop following; keys that scroll the charts, Space on a button and Ctrl+keys must not."""
+    assert page["keys"] == {
+        "arrow_on_play_button": False, "pagedown_on_word": False, "space_on_play_button": True,
+        "arrow_in_charts": True, "ctrl_arrow_on_word": True, "letter_on_word": True,
+        "body_after_press_in_column": False, "body_after_press_in_charts": True,
+    }
+    assert page["press"] == {"scrollbar": False, "padding": True, "word": True}
+
+
+def test_page_stacked_layout_never_follows(page):
+    assert page["narrow"] == {"scrolls": 0, "following": True, "pill_hidden": True}
+
+
+def test_page_backstops(page):
+    assert page["timeupdate"] == [10]  # no animation frames (a hidden tab): timeupdate still moves the highlight
+    assert page["late_chart"] == {"before": 0, "x": iso(word_wall_ms(5))}  # a chart drawn late still gets its cursor

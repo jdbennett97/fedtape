@@ -37,6 +37,7 @@ IEX_LINE = ("Data provided for free by IEX. By accessing or using IEX Historical
             "Data Terms of Use.")
 CHART_LABEL = "IEX-only prices: IEX quote midpoint (line), IEX trades (dots)"
 INK, AMBER, GREY = "#2C2C2A", "#BA7517", "#B4B2A9"
+CURSOR = "#D85A30"  # Step 6b's playback cursor: full height, unlike the short amber whiskers
 SLOT_SHAPES, SLOT_NOTES = 8, 6  # shapes[0..7] and annotations[0..5] are fixed slots; static ones follow
 BAND = (0, 1)  # trace indices of the ask and bid lines: sync.js refits the price axis from them when it turns the page
 Y_PAD, Y_MIN_SPAN = 0.015, 0.10  # $ around the prices in an answer's view, and the narrowest price axis
@@ -175,18 +176,26 @@ def turn_labels(turns, answers):
 
 def now_labels(turns, answers):
     """What the Now line calls each turn while it airs (sync.js reads it from the turn's data-now): an answer by its
-    label, a reporter by the question and who asks it, anyone else by role."""
+    label, a reporter by the question they ask, anyone else by role. A reporter who only speaks around someone else's
+    question (a thank-you after their answer, say) gets just their name, never that other question's number (review
+    finding, 2026-10-06)."""
     by_turn, names = {a["turn"]: a for a in answers}, turn_labels(turns, answers)
+    askers = {a["label"].replace("Answer", "Question"): a["asker"] for a in answers if a["kind"] == "answer"}
     out = {}
     for t in turns.itertuples():
         if t.turn in by_turn:
             out[t.turn] = by_turn[t.turn]["label"]
         elif t.role == "reporter":
             q = names[t.turn]
-            out[t.turn] = f"{q} · {t.speaker}" if q.startswith("Question") else t.speaker
+            out[t.turn] = f"{q} · {t.speaker}" if askers.get(q) == t.speaker else t.speaker
         else:
             out[t.turn] = t.role.capitalize()
     return out
+
+
+def now_attr(label):
+    """A turn's data-now attribute, which sync.js reads back as text (a name may hold a quote or an ampersand)."""
+    return f'data-now="{html.escape(label)}"'
 
 
 def runs_into(t_ns, answer_turn, turn_start_ns, turn_ids, names, broadcast_end_ns):
@@ -358,7 +367,7 @@ def figure(sym, about, data, answers, offset_ms, on_air, u, statement, window):
     slot_line = {"type": "line", "xref": "x", "yref": "y", "x0": x_air[0], "x1": x_air[0], "y0": y_air[0], "y1": y_air[0],
                  "visible": False, "line": {"color": INK, "width": 1}}
     band = dict(slot_line, type="rect", yref="paper", y0=0, y1=1, line={"width": 0}, layer="below")
-    shapes = [dict(slot_line, yref="paper", y0=0, y1=1, line={"color": "#D85A30", "width": 1.5}),  # 0: Step 6b cursor
+    shapes = [dict(slot_line, yref="paper", y0=0, y1=1, line={"color": CURSOR, "width": 1.5}),  # 0: Step 6b cursor
               dict(band, fillcolor="rgba(29,158,117,0.14)"),  # 1: the selected answer (full height at any zoom)
               dict(band, fillcolor="rgba(127,119,221,0.28)"),  # 2: first word +/- uncertainty_s
               dict(slot_line, line={"color": "#888780", "width": 1, "dash": "dash"})]  # 3: price at first word
@@ -674,6 +683,7 @@ def legend(u):
         ("height:9px;background:rgba(127,119,221,0.5)", f"first word ±{u:.2f} s"),
         ("height:12px;width:4px;background:#888780", f"range if the clock is off ±{u:.2f} s"),
         ("height:9px;background:rgba(29,158,117,0.25)", "the Chair's answers"),
+        (f"height:12px;width:2px;background:{CURSOR}", "the word playing now"),
     ]) + '<span class="lg">Times are ET, as aired.</span></div>')
 
 
@@ -734,7 +744,7 @@ def root(date):
                 by_turn = {a["turn"]: a for a in m["answers"]}
                 for t in m["turns"].itertuples():
                     spans = m["spans"][t.turn]
-                    now_as = f'data-now="{html.escape(m["now_labels"][t.turn])}"'  # the Now line's label (sync.js)
+                    now_as = now_attr(m["now_labels"][t.turn])
                     if t.turn in by_turn:
                         a = by_turn[t.turn]
                         meta = f"aired {et(a['t0_ns'])} ET (±{m['u']:.2f} s) · {duration((a['end_ns'] - a['t0_ns']) / NS)}"
@@ -798,7 +808,7 @@ def root(date):
         go = '.scrollIntoView({block:"start",behavior:"smooth"})'
         narrow = (f"const h = getHtmlElement({header.id}), bar = document.querySelector('.ft-top').offsetHeight; "
                   "window.scrollTo({top: h.getBoundingClientRect().top + scrollY - bar - 8, behavior: 'smooth'});")
-        ui.run_javascript(f"if (window.innerWidth <= 1000) {{ {narrow} }}"  # below the sticky player bar
+        ui.run_javascript(f"if (window.matchMedia({json.dumps(NARROW)}).matches) {{ {narrow} }}"  # below the sticky bar
                           + (f" else getHtmlElement({cards[turn].id}){go};" if from_rail else ""))
 
     hooks = {"air_t0_ms": m["air0_ns"] // 10**6, "et_offset_ms": m["offset_ms"], "u": m["u"],

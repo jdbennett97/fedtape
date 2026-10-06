@@ -9,7 +9,8 @@
 // during playback the chart turns the page (same width, cursor 10% in, price axis refitted); data-t has 3 decimals so
 // the cursor's UTC equals the word's UTC to the ms.
 //
-// The pure helpers at the top are exported for tests/test_sync_js.py (run under node); the rest needs a browser.
+// The pure helpers at the top are exported for tests/test_sync_js.py (run under node); the rest needs a page, which
+// tests/sync_page.js fakes for the same tests.
 (function () {
   'use strict';
 
@@ -97,17 +98,29 @@
     return [cur - lead, cur - lead + w];
   }
 
-  const helpers = { wordAt, isoWall, utcClock, etClock, parseWall, upperBound, yRange, turnPage };
+  // Playback rather than a seek: the audio clock moved forward by at most NATURAL_MS since the previous tick, with no
+  // seek under way. It looks at the audio clock, not at the gap between two words' starts: a 3 s pause between words is
+  // still playback, and judging by the gap left the cursor off the chart for good (review finding, 2026-10-06).
+  const NATURAL_MS = 2000;  // a throttled hidden tab still ticks about once a second
+  function isPlayback(prevT, t, seeking) {
+    return !seeking && prevT !== null && t >= prevT && (t - prevT) * 1000 <= NATURAL_MS;
+  }
+
+  // The highlight looks this far ahead of currentTime. data-t can sit up to 1 ms after a word's own start (an anchor
+  // with a sub-ms part), and a seek can land a few microseconds short; without it, a click on an answer could light up
+  // the word before its first one. 2 ms early can't be heard.
+  const EARLY_S = 0.002;
+
+  const helpers = { wordAt, isoWall, utcClock, etClock, parseWall, upperBound, yRange, turnPage, isPlayback, EARLY_S };
   if (typeof module === 'object' && module.exports) module.exports = helpers;
   if (typeof window === 'undefined' || !window.FT) return;
 
   // ------------------------------------------------------------------ the page
 
   const FT = window.FT;
-  const NATURAL_MS = 2000;  // a step forward up to this long is playback, not a seek (a throttled tab ticks ~1/s)
   const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
   let audio, spans, ts, ms, labels, col, nowEl, pill, narrow;
-  let cur = -1, raf = 0, jumping = false, following = true, scrolling = null;
+  let cur = -1, raf = 0, jumping = false, following = true, scrolling = null, lastT = null, lastDown = null;
   const drawn = {};  // per chart: the word index its cursor shows, and that word's wall ms (null: hidden)
 
   function graph(sym) {  // the Plotly div, once plotly.js (loaded asynchronously) has drawn it
@@ -128,7 +141,7 @@
     const p = { 'shapes[0].x0': x, 'shapes[0].x1': x, 'shapes[0].visible': true };
     const range = gd.layout.xaxis.range || [];
     const page = turnPage(parseWall(range[0]), parseWall(range[1]), prev ? prev.wall : null, wall,
-                          natural && prev && prev.k >= 0 && prev.k < cur && wall - prev.wall <= NATURAL_MS);
+                          natural && prev && prev.k >= 0 && prev.k < cur);
     if (page) {
       p['xaxis.range'] = page.map(isoWall);
       const y = yRange(gd.data[FT.band[0]], gd.data[FT.band[1]], p['xaxis.range'][0], p['xaxis.range'][1],
@@ -148,8 +161,12 @@
     nowEl.textContent = `Now: ${labels[cur]} · ${etClock(utc + FT.et_offset_ms)} ET ${FT.u_text} · ${utcClock(utc)} UTC`;
   }
 
-  function setPill() {
+  function setPill() {  // shown while the reader has stopped following; its arrow points to where the word is
     pill.hidden = following || audio.paused || narrow.matches;
+    if (pill.hidden || cur < 0) return;
+    const above = spans[cur].getBoundingClientRect().bottom < col.getBoundingClientRect().top + col.clientTop;
+    const label = `${above ? '↑' : '↓'} Back to the current word`;
+    if (pill.textContent !== label) pill.textContent = label;
   }
 
   // Keep the word in view in the two-column layout. After a seek to a turn's first word, align that turn (its card)
@@ -175,16 +192,19 @@
   }
 
   function update() {
-    const k = wordAt(ts, audio.currentTime, cur);
+    const t = audio.currentTime, k = wordAt(ts, t + EARLY_S, cur);
+    const step = !jumping && isPlayback(lastT, t, audio.seeking);  // audio.seeking: set before 'seeking' fires
+    lastT = t;
     const stale = Object.keys(FT.plots).some((s) => !drawn[s] || drawn[s].k !== k);
     if (k === cur && !stale) return;
-    const natural = !jumping && k > cur;
+    const natural = step && k > cur;
     if (k !== cur) {
       if (cur >= 0) spans[cur].classList.remove('now');
       if (k >= 0) spans[k].classList.add('now');
       cur = k;
       say();
       follow(false);
+      if (!pill.hidden) setPill();
     }
     for (const sym of Object.keys(FT.plots)) {
       if (!drawn[sym] || drawn[sym].k !== cur) draw(sym, natural);
@@ -199,9 +219,22 @@
   }
 
   function userScrolled() {
-    if (!following) return;
+    if (!following || narrow.matches) return;  // the stacked layout never follows, so there is nothing to stop
     following = false;
+    scrolling = null;  // the reader took over: a scroll of ours still marked in flight must not block the button
     setPill();
+  }
+
+  // A scroll key scrolls what holds the focus (Chromium starts there and climbs), so it moves the transcript only when
+  // the focus is inside it, for instance on a "Play answer" button just clicked (Quasar leaves focus on it). With the
+  // focus on the body, the last place pressed stands in. Space and Enter press a button instead; form fields keep their
+  // keys (review findings, 2026-10-06: judging by the key's target missed the common case and caught the charts' keys).
+  function keyScrolls(e) {
+    if (!SCROLL_KEYS.has(e.key) || e.altKey || e.ctrlKey || e.metaKey) return false;
+    const t = e.target === document.body || e.target === document.documentElement ? lastDown : e.target;
+    if (!t || !col.contains(t)) return false;
+    if (t.closest('input, textarea, select, audio, [contenteditable]')) return false;
+    return !(e.key === ' ' && t.closest('button, summary, a'));
   }
 
   function start() {
@@ -223,7 +256,7 @@
     });
     audio.addEventListener('pause', () => { update(); setPill(); });
     audio.addEventListener('seeking', () => {
-      jumping = true;
+      jumping = true;  // no step counts as playback until 'seeked' (lastT then restarts from the new time)
       following = true;
       setPill();
     });
@@ -234,13 +267,11 @@
     audio.addEventListener('timeupdate', update);  // the backstop: still fires in a hidden tab, about 4 times a second
     col.addEventListener('wheel', userScrolled, { passive: true });
     col.addEventListener('touchmove', userScrolled, { passive: true });
-    col.addEventListener('pointerdown', (e) => { if (e.target === col) userScrolled(); });  // its scrollbar
-    document.addEventListener('keydown', (e) => {
-      const t = e.target;
-      if (SCROLL_KEYS.has(e.key) && !(t.closest && t.closest('button, input, textarea, select, audio, [contenteditable]'))) {
-        userScrolled();
-      }
-    });
+    // a press on the column's scrollbar (clientWidth leaves the scrollbar out); not one on its padding or between turns
+    col.addEventListener('pointerdown', (e) => { if (e.target === col && e.offsetX >= col.clientWidth) userScrolled(); });
+    col.addEventListener('scroll', () => { if (!pill.hidden) setPill(); }, { passive: true });
+    document.addEventListener('pointerdown', (e) => { lastDown = e.target; }, true);
+    document.addEventListener('keydown', (e) => { if (keyScrolls(e)) userScrolled(); });
     pill.addEventListener('click', () => {
       following = true;
       setPill();
@@ -264,5 +295,5 @@
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => init(300));
   else init(300);
-  window.FT_sync = { state: () => ({ cur, following, jumping, drawn: JSON.parse(JSON.stringify(drawn)) }) };
+  window.FT_sync = { early_s: EARLY_S, state: () => ({ cur, following, jumping, drawn: JSON.parse(JSON.stringify(drawn)) }) };
 })();

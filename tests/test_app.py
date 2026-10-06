@@ -111,6 +111,52 @@ def test_word_ms_is_the_utc_ms_minus_the_anchor_ms():
                 assert app.word_ms(air0, t) / 1000 <= t
 
 
+def test_word_spans_use_the_anchor_sub_ms():
+    """Sep 16's anchor is a whole ms, so the real-data tests can't tell whether word_spans uses the anchor's sub-ms
+    part. Here it decides the ms: 0.999999 ms of anchor + 0.0005 ms of word cross into the next ms."""
+    turns = app.pd.DataFrame({"turn": [0], "speaker": ["X"], "role": ["chair"], "text": ["Hello"]})
+    words = app.pd.DataFrame({"turn": [0], "word": ["hello"], "t_audio_start": [1.0000005]})
+    assert 'data-t="1.001"' in app.word_spans(turns, words, 10**18 + 999_999)[0]
+    assert 'data-t="1.000"' in app.word_spans(turns, words, 10**18)[0]
+
+
+def test_build_model_spans_use_its_own_anchor(monkeypatch, real_model):
+    """build_model hands word_spans the anchor it uses for everything else, sub-ms part included: shifted by 0.999999
+    ms, every word still prints its own UTC (the words with sub-ms starts move to the next ms)."""
+    shifted = bars.anchor_ns
+    monkeypatch.setattr(bars, "anchor_ns", lambda air_t0: shifted(air_t0) + 999_999)
+    m = app.build_model(DATE, {})
+    words = app.pd.read_parquet(config.DERIVED / DATE / "official_words.parquet")
+    shown = re.findall(r'data-t="([^"]+)"', "".join(m["spans"][t] for t in m["turns"].turn))
+    firsts = first_token_starts(m, words)
+    assert m["air0_ns"] % 10**6 == 999_999 and len(shown) == len(firsts)
+    for s, t in zip(shown, firsts):
+        assert app.utc_clock((m["air0_ns"] // 10**6 + round(float(s) * 1000)) * 10**6) == app.utc_clock(
+            m["air0_ns"] + round(t * app.NS)), (s, t)
+    moved = sum(s != r for s, r in zip(shown, re.findall(r'data-t="([^"]+)"', "".join(
+        real_model["spans"][t] for t in real_model["turns"].turn))))
+    assert moved > 0  # the case the shift exercises
+
+
+def test_a_reporter_who_asks_nothing_gets_just_their_name():
+    """Alice thanks the Chair after her answer, before the moderator calls Bob: the Now line must not credit her with
+    Bob's question (review finding, 2026-10-06)."""
+    turns = app.pd.DataFrame({
+        "turn": range(8), "role": ["chair", "reporter", "chair", "reporter", "moderator", "reporter", "chair", "chair"],
+        "speaker": ["CHAIR", "ALICE", "CHAIR", "ALICE", "MOD", "BOB", "CHAIR", "CHAIR"],
+        "text": ["Good day.", "A question?", "An answer.", "Thank you.", "Bob.", "Another question?",
+                 " ".join(["word"] * 30), "Thank you."]})
+    rows = [(t.turn, t.role, w, i) for t in turns.itertuples() for i, w in enumerate(t.text.split())]
+    words = app.pd.DataFrame({"turn": [r[0] for r in rows], "role": [r[1] for r in rows], "word": [r[2] for r in rows],
+                              "t_audio_start": [r[0] * 100.0 + r[3] for r in rows],
+                              "t_audio_end": [r[0] * 100.0 + r[3] + 0.5 for r in rows], "method": "matched"})
+    answers = app.answer_rows(turns, words, 0.0)
+    assert [a["asker"] for a in answers if a["kind"] == "answer"] == ["ALICE", "BOB"]
+    labels = app.now_labels(turns, answers)
+    assert labels[1] == "Question 1 · ALICE" and labels[5] == "Question 2 · BOB"
+    assert labels[3] == "ALICE" and labels[4] == "Moderator"  # not "Question 2 · ALICE"
+
+
 def test_transcript_text_is_escaped():
     turns = app.pd.DataFrame({"turn": [0], "speaker": ["X"], "role": ["chair"], "text": ["Hello <script>x</script> & co"]})
     words = app.pd.DataFrame({"turn": [0] * 5, "word": ["hello", "script", "x", "script", "co"],
@@ -125,6 +171,12 @@ def test_now_labels(real_model):
     assert labels[0] == "Opening statement" and labels[9] == "Answer 3" and labels[53] == "Closing remark"
     assert labels[8] == "Question 3 · EDWARD LAWRENCE" and labels[7] == "Moderator"
     assert labels[52] == "JENNIFER SCHONBERGER"  # her thank-you after Answer 16 belongs to no question
+
+
+def test_now_attr_escapes_names():
+    p, attr = NowSpans(), app.now_attr('Question 2 · O"BRIEN & <CO>')
+    p.feed(f'<div {attr}><span class="w" data-t="1.000">x</span></div>')
+    assert p.labels == {'Question 2 · O"BRIEN & <CO>'} and p.inside == 1  # read back exactly, nothing broken out
 
 
 def test_answers_labels_and_first_word(real_model):
@@ -345,7 +397,8 @@ def test_figure_contract(real_model):
         assert notes[0]["text"] == app.CHART_LABEL  # Gate 7 label inside the figure, so exports keep it
         assert notes[app.SLOT_NOTES]["text"] == "FOMC statement, 2:00 PM"  # from config.STATEMENT_ET, not typed in
         assert shapes[0]["visible"] is False and shapes[0]["yref"] == "paper"  # Step 6b's cursor slot
-        assert shapes[0]["type"] == "line" and shapes[0]["xref"] == "x" and shapes[0]["line"]["color"] != app.INK
+        assert shapes[0]["type"] == "line" and shapes[0]["xref"] == "x" and shapes[0]["line"]["color"] == app.CURSOR
+        assert (shapes[0]["y0"], shapes[0]["y1"]) == (0, 1) and shapes[0]["line"]["width"] >= 1  # full height, seen
         assert [tr["type"] for tr in fig["data"]] == ["scattergl"] * 4  # cheap Plotly.relayout for the 6b cursor
         ask, bid = (fig["data"][i] for i in app.BAND)  # sync.js refits the price axis from these when it turns a page
         assert (ask["name"], bid["name"]) == ("IEX ask", "IEX bid–ask")
@@ -365,6 +418,37 @@ def test_figure_contract(real_model):
             args = button["args"][0]
             assert all(args[f"shapes[{k}].visible"] is False for k in range(1, app.SLOT_SHAPES))
             assert all(args[f"annotations[{k}].visible"] is False for k in range(1, app.SLOT_NOTES))
+
+
+def test_the_legend_explains_the_cursor():
+    assert f"background:{app.CURSOR}" in app.legend(1.451) and "the word playing now" in app.legend(1.451)
+
+
+def test_the_stacked_layout_hides_the_follow_button():
+    """One breakpoint (NARROW) for the CSS, sync.js and select()'s scroll; under it the transcript never follows, so
+    its 'Back to the current word' button never shows."""
+    stacked = app.CSS[app.CSS.index("@media " + app.NARROW):]
+    assert ".ft-follow-box{display:none}" in stacked
+    assert app.NARROW == "(max-width:1000px)"  # the layout break the user reviewed in Step 6a
+
+
+def quotes(*rows):
+    return app.pd.DataFrame(rows, columns=["ts_utc_ns", "bid", "ask"])
+
+
+T0 = 1_789_583_421_913 * 10**6
+
+
+@pytest.mark.parametrize("q, want", [
+    (quotes((T0 - 20 * app.NS, 80.90, 81.00), (T0 + 10 * app.NS, 81.00, 81.10)), [80.885, 81.115]),  # padded 1.5 cents
+    (quotes((T0 - 20 * app.NS, 81.00, 81.01)), [80.955, 81.055]),  # a narrow view widened to 10 cents about its middle
+    (quotes((T0 - 20 * app.NS, 81.00, 81.04)), [80.97, 81.07]),  # 7 cents once padded: still widened to 10
+])
+def test_answer_view_pads_prices_by_a_cent_and_a_half_with_a_ten_cent_floor(q, want):
+    """The price axis of an answer's view, which sync.js's page turn repeats (tests/test_sync_js.py checks the two
+    agree): every bid and ask in view, 1.5 cents either side, at least 10 cents tall."""
+    p = app.patch([], {"t0_ns": T0, "end_ns": T0 + 30 * app.NS}, {"quotes": q}, -14_400_000, 1.451, [], 0)
+    assert p["yaxis.range"] == want
 
 
 def test_examples_show_every_state(real_model):
@@ -488,8 +572,10 @@ async def test_every_answer_seeks_then_plays(user, real_model):
         sent.clear()
         user.find(marker=f"answer-{a['turn']}").click()  # runs the Python handler only
         await until(sent, lambda c: sum("relayout" in x for x in c) >= len(real_model["symbols"])
-                    and any("innerWidth" in x for x in c))
+                    and any("matchMedia" in x for x in c))
         codes = scripts(sent)
+        # the stacked layout's scroll uses the same breakpoint as the CSS and sync.js
+        assert any(f"window.matchMedia({json.dumps(app.NARROW)}).matches" in c for c in codes)
         assert not any('"seek"' in c or '"play"' in c for c in codes), "a second seek from the server"
         assert sum("relayout" in c for c in codes) == len(real_model["symbols"])
         for msg in sent:
