@@ -1,4 +1,4 @@
-"""Step 6a: the replay page.
+"""Steps 6a and 6b: the replay page.
 
     uv run python app.py                 # then open http://127.0.0.1:8080
     uv run python app.py --port 8081 --date 2026-09-16
@@ -6,11 +6,13 @@
 One page: the Fed's audio, the official transcript (every word tagged with its audio time), and for each instrument in
 INSTRUMENTS a moves card and a price chart. Clicking an answer plays it from its first word and shows what each price
 did 10, 30, 60 and 120 s later, with the range of each change if the anchor clock is off by up to uncertainty_s.
+During playback (Step 6b, sync.js) the word being spoken is highlighted, a cursor on each chart sits at its start and
+the Now line shows its time, all in the browser: playback sends nothing to the server.
 
 Everything comes from data/derived/<date>/ plus the raw audio.wav, served read-only through NiceGUI's media route
 (HTTP range requests, so seeking is exact). The page makes no network calls: NiceGUI serves every asset, plotly.js
 included, from /_nicegui/. Each figure is built once; afterwards only Plotly.relayout touches it, so Step 6b's
-per-tick cursor never resends a figure. The audio is passed to ui.audio as a URL string, never a Path: a Path makes a
+per-word cursor never resends a figure. The audio is passed to ui.audio as a URL string, never a Path: a Path makes a
 shared auto route that NiceGUI deletes when any tab closes (found in the Step 6a research, 2026-10-02).
 """
 import argparse
@@ -18,6 +20,7 @@ import html
 import json
 from datetime import datetime, timezone
 from functools import cache
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -35,6 +38,10 @@ IEX_LINE = ("Data provided for free by IEX. By accessing or using IEX Historical
 CHART_LABEL = "IEX-only prices: IEX quote midpoint (line), IEX trades (dots)"
 INK, AMBER, GREY = "#2C2C2A", "#BA7517", "#B4B2A9"
 SLOT_SHAPES, SLOT_NOTES = 8, 6  # shapes[0..7] and annotations[0..5] are fixed slots; static ones follow
+BAND = (0, 1)  # trace indices of the ask and bid lines: sync.js refits the price axis from them when it turns the page
+Y_PAD, Y_MIN_SPAN = 0.015, 0.10  # $ around the prices in an answer's view, and the narrowest price axis
+NARROW = "(max-width:1000px)"  # the stacked (phone) layout, in the CSS and in sync.js
+SYNC_JS = Path(__file__).with_name("sync.js").read_text(encoding="utf-8")  # Step 6b, inlined into the page
 NS = 10**9
 
 
@@ -94,8 +101,16 @@ def clock(seconds):
 
 # ---------------------------------------------------------------- the model, built once per process
 
-def word_spans(turns, words):
-    """{turn: html} with each display word in a span carrying the audio start of its first official token.
+def word_ms(air0_ns, t_audio):
+    """A word's data-t in integer ms: its UTC time cut to the ms (as utc_clock prints it), minus air_t0 cut to the ms.
+    So window.FT.air_t0_ms + data-t * 1000 is exactly the ms the page prints for that word (Gate 6b-1 compares the
+    cursor's UTC with the word's), and data-t never exceeds the word's audio start while air_t0 is a whole ms, so a click
+    that seeks to the first word lands on it (user decision 2026-10-06: 3 decimals; at 2, 0.3% of words were 1-5 ms off)."""
+    return (int(air0_ns) + round(float(t_audio) * NS)) // 10**6 - int(air0_ns) // 10**6
+
+
+def word_spans(turns, words, air0_ns):
+    """{turn: html} with each display word in a span carrying the audio start of its first official token (word_ms).
     Display words map to tokens through align.normalize, the same function that made official_words."""
     out = {}
     for t in turns.itertuples():
@@ -110,7 +125,7 @@ def word_spans(turns, words):
                 continue
             if mine != given[k:k + n]:
                 raise ValueError(f"turn {t.turn}: display word {w!r} doesn't match official tokens {given[k:k + n]}")
-            spans.append(f'<span class="w" data-t="{starts[k]:.2f}">{html.escape(w)}</span>')
+            spans.append(f'<span class="w" data-t="{word_ms(air0_ns, starts[k]) / 1000:.3f}">{html.escape(w)}</span>')
             k += n
         if k != len(given):
             raise ValueError(f"turn {t.turn}: {len(given) - k} official tokens left after the display words")
@@ -156,6 +171,22 @@ def turn_labels(turns, answers):
             names[t.turn] = nxt["label"].replace("Answer", "Question") if nxt and nxt["kind"] == "answer" else (
                 "the closing remarks" if nxt else "the end")
     return names
+
+
+def now_labels(turns, answers):
+    """What the Now line calls each turn while it airs (sync.js reads it from the turn's data-now): an answer by its
+    label, a reporter by the question and who asks it, anyone else by role."""
+    by_turn, names = {a["turn"]: a for a in answers}, turn_labels(turns, answers)
+    out = {}
+    for t in turns.itertuples():
+        if t.turn in by_turn:
+            out[t.turn] = by_turn[t.turn]["label"]
+        elif t.role == "reporter":
+            q = names[t.turn]
+            out[t.turn] = f"{q} · {t.speaker}" if q.startswith("Question") else t.speaker
+        else:
+            out[t.turn] = t.role.capitalize()
+    return out
 
 
 def runs_into(t_ns, answer_turn, turn_start_ns, turn_ids, names, broadcast_end_ns):
@@ -307,8 +338,8 @@ def standing(q, lo_ns, hi_ns):
 
 def figure(sym, about, data, answers, offset_ms, on_air, u, statement, window):
     """The chart for one instrument as a plain dict, built once. shapes[0..7] and annotations[0..5] are slots that
-    a click fills through Plotly.relayout; shapes[0] is kept for Step 6b's cursor. Every series is drawn from the exact
-    quote and trade times (a band from 1 s bars trailed the line by up to 1 s)."""
+    a click fills through Plotly.relayout; shapes[0] is Step 6b's cursor, which only sync.js moves. Every series is
+    drawn from the exact quote and trade times (a band from 1 s bars trailed the line by up to 1 s)."""
     q, t = data["quotes"], data["trades"]
     mx, my = steps(q.ts_utc_ns, (q.bid + q.ask) / 2, offset_ms)
     bx, by = steps(q.ts_utc_ns, q.bid, offset_ms)
@@ -327,7 +358,7 @@ def figure(sym, about, data, answers, offset_ms, on_air, u, statement, window):
     slot_line = {"type": "line", "xref": "x", "yref": "y", "x0": x_air[0], "x1": x_air[0], "y0": y_air[0], "y1": y_air[0],
                  "visible": False, "line": {"color": INK, "width": 1}}
     band = dict(slot_line, type="rect", yref="paper", y0=0, y1=1, line={"width": 0}, layer="below")
-    shapes = [dict(slot_line, yref="paper", y0=0, y1=1),  # 0: Step 6b cursor
+    shapes = [dict(slot_line, yref="paper", y0=0, y1=1, line={"color": "#D85A30", "width": 1.5}),  # 0: Step 6b cursor
               dict(band, fillcolor="rgba(29,158,117,0.14)"),  # 1: the selected answer (full height at any zoom)
               dict(band, fillcolor="rgba(127,119,221,0.28)"),  # 2: first word +/- uncertainty_s
               dict(slot_line, line={"color": "#888780", "width": 1, "dash": "dash"})]  # 3: price at first word
@@ -407,10 +438,10 @@ def patch(rows, answer, data, offset_ms, u, intos, n_labels):
     win = standing(data["quotes"], lo_ns, hi_ns)  # includes the quote standing at t0, so the first-word price too
     ok = [r for r in rows if not r.get("reason")]
     ys = list(win.bid) + list(win.ask) + [r["base_mid"] + r[k] / 100 for r in ok for k in ("move_lo_c", "move_hi_c")]
-    y0, y1 = (min(ys) - 0.015, max(ys) + 0.015) if ys else (0, 1)
-    if y1 - y0 < 0.10:
+    y0, y1 = (min(ys) - Y_PAD, max(ys) + Y_PAD) if ys else (0, 1)
+    if y1 - y0 < Y_MIN_SPAN:
         mid = (y0 + y1) / 2
-        y0, y1 = mid - 0.05, mid + 0.05
+        y0, y1 = mid - Y_MIN_SPAN / 2, mid + Y_MIN_SPAN / 2
     x = lambda ns: xt(ns, offset_ms)  # noqa: E731
     p = {"xaxis.range": [x(lo_ns), x(hi_ns)], "yaxis.range": [round(y0, 4), round(y1, 4)],
          "shapes[1].x0": x(t0), "shapes[1].x1": x(end), "shapes[1].visible": True,
@@ -498,7 +529,8 @@ def build_model(date, symbols):
     on_air = (air0 + round(words.t_audio_start.min() * NS), air0 + round(words.t_audio_end.max() * NS))
     statement = config.on_date(date, config.STATEMENT_ET)
     model = {"date": date, "u": u, "air0_ns": air0, "offset_ms": offset, "turns": turns, "answers": answers,
-             "spans": word_spans(turns, words), "on_air": on_air, "symbols": {}}
+             "spans": word_spans(turns, words, air0), "now_labels": now_labels(turns, answers), "on_air": on_air,
+             "symbols": {}}
     for sym, src in symbols.items():
         data = load_symbol(date, sym, src)
         m = data["moves"]
@@ -564,6 +596,9 @@ color:#444441;margin-bottom:12px}
 .a-head{font-size:11.5px;color:#0F6E56;font-weight:500}.a-meta{font-size:11.5px;color:#5F5E5A}
 .a-body{font-size:13.5px;line-height:1.6;margin-top:4px}
 .w.now{background:#ffe9a8;border-radius:3px}
+.ft-follow-box{position:sticky;bottom:12px;height:0;z-index:5}
+.ft-follow{position:absolute;bottom:0;left:50%;transform:translateX(-50%);border:1px solid #85B7EB;border-radius:999px;
+background:#E6F1FB;color:#0C447C;font-size:12px;padding:3px 12px;cursor:pointer;white-space:nowrap}
 .mv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:10px;margin:8px 0}
 .mv-card{border:1px solid #E5E3DC;border-radius:12px;padding:8px 12px;background:#fff}
 .mv-title{font-size:13px;margin-bottom:4px}
@@ -589,10 +624,10 @@ color:#444441;margin-bottom:12px}
 .ft-foot{font-size:11.5px;color:#888780;border-top:1px solid #E5E3DC;padding-top:8px;margin-top:12px}
 .ft-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:#5F5E5A;margin:0 4px 2px}
 .ft-legend .lg{display:inline-flex;align-items:center;gap:4px}.ft-legend .sw{display:inline-block;width:12px}
-@media (max-width:1000px){.ft-page{height:auto}.ft-grid{display:block}.ft-col{overflow:visible}
+@media """ + NARROW + """{.ft-page{height:auto}.ft-grid{display:block}.ft-col{overflow:visible}
 .ft-col+.ft-col{border-left:0}.ft-top{position:sticky;top:0;z-index:10}
 .ft-explain dl{grid-template-columns:80px 1fr}.mv-grid{grid-template-columns:minmax(0,1fr)}
-.mv-head,.mv-row{grid-template-columns:46px 66px minmax(0,1fr) 70px;gap:6px}}
+.mv-head,.mv-row{grid-template-columns:46px 66px minmax(0,1fr) 70px;gap:6px}.ft-follow-box{display:none}}
 """
 
 EXAMPLE_ROWS = [  # labelled examples of every state, drawn by the real renderer (Sep 16 has no greyed or stale moves)
@@ -699,6 +734,7 @@ def root(date):
                 by_turn = {a["turn"]: a for a in m["answers"]}
                 for t in m["turns"].itertuples():
                     spans = m["spans"][t.turn]
+                    now_as = f'data-now="{html.escape(m["now_labels"][t.turn])}"'  # the Now line's label (sync.js)
                     if t.turn in by_turn:
                         a = by_turn[t.turn]
                         meta = f"aired {et(a['t0_ns'])} ET (±{m['u']:.2f} s) · {duration((a['end_ns'] - a['t0_ns']) / NS)}"
@@ -712,14 +748,17 @@ def root(date):
                             ui.button("Play answer", icon="play_arrow").props("flat dense no-caps size=sm").mark(
                                 f"answer-{t.turn}").on("click", lambda _, tt=t.turn: select(tt),
                                                        js_handler=play_here(a["t_start"]))
-                            ui.html(f'<div class="a-body">{spans}</div>', sanitize=False)
+                            ui.html(f'<div class="a-body" {now_as}>{spans}</div>', sanitize=False)
                         cards[t.turn] = card
                     elif t.role == "reporter":
-                        ui.html(f'<div class="t-rep"><div class="t-who">{html.escape(t.speaker)} · question</div>'
-                                f'{spans}</div>', sanitize=False)
+                        ui.html(f'<div class="t-rep" {now_as}><div class="t-who">{html.escape(t.speaker)} · question'
+                                f'</div>{spans}</div>', sanitize=False)
                     else:
-                        ui.html(f'<div class="t-mod"><b>{html.escape(t.speaker)}</b> ({t.role}) {spans}</div>',
+                        ui.html(f'<div class="t-mod" {now_as}><b>{html.escape(t.speaker)}</b> ({t.role}) {spans}</div>',
                                 sanitize=False)
+                # shown by sync.js once the reader scrolls the transcript during playback (two-column layout only)
+                ui.html('<button type="button" class="ft-follow" hidden>↓ Back to the current word</button>',
+                        sanitize=False).classes("ft-follow-box").mark("follow")
             with ui.element("div").classes("ft-col"):
                 header = ui.html('<div class="ft-empty">Click any answer (the Play answer buttons, or the row of '
                                  'numbers above) to hear it from its first word. This panel then shows what each price '
@@ -750,8 +789,7 @@ def root(date):
         header.set_content(f'<div class="ft-sel">{a["label"]}{to} · first word aired {et(a["t0_ns"])} ET '
                            f'±{m["u"]:.2f} s <span class="ft-sub">({clock(a["t_start"])} into the recording, '
                            f'{utc_clock(a["t0_ns"])} UTC)</span></div>')
-        now.set_content(f'<span class="ft-now">Now: {a["label"]} · {et(a["t0_ns"])} ET · '
-                        f'{utc_clock(a["t0_ns"])} UTC</span>')
+        # the Now line is sync.js's alone from here on: it follows the audio (and a set_content would overwrite it)
         for sym, s in m["symbols"].items():
             boxes[sym].set_content(s["cards"][turn])
             plots[sym].run_plot_method("relayout", s["patches"][turn])
@@ -763,9 +801,12 @@ def root(date):
         ui.run_javascript(f"if (window.innerWidth <= 1000) {{ {narrow} }}"  # below the sticky player bar
                           + (f" else getHtmlElement({cards[turn].id}){go};" if from_rail else ""))
 
-    hooks = {"air_t0_ms": m["air0_ns"] / 1e6, "et_offset_ms": m["offset_ms"], "u": m["u"], "audio": audio.id,
-             "plots": {sym: p.id for sym, p in plots.items()}}
-    ui.add_head_html(f"<script>window.FT = {json.dumps(hooks)};</script>")  # Step 6b's client-side handler reads this
+    hooks = {"air_t0_ms": m["air0_ns"] // 10**6, "et_offset_ms": m["offset_ms"], "u": m["u"],
+             "u_text": f"±{m['u']:.2f} s", "audio": audio.id, "now": now.id,
+             "plots": {sym: p.id for sym, p in plots.items()}, "band": BAND, "y_pad": Y_PAD, "y_min": Y_MIN_SPAN,
+             "narrow": NARROW}
+    ui.add_head_html(f"<script>window.FT = {json.dumps(hooks)};</script>")  # what sync.js reads
+    ui.add_head_html(f"<script>{SYNC_JS}</script>")
 
 
 def setup(date=config.DATE):
