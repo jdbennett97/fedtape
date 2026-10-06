@@ -1,0 +1,31 @@
+# Runs the test suite on every PR and every push to main. data/raw and data/derived are git-ignored (licensing and
+# size), so the tests that need the real Sep 16 files skip here (`-rs` lists them): run `uv run pytest` locally
+# before every PR too.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:  # a newer push to the same PR or branch cancels the older run
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: windows-latest  # the dev machine and the recorder are Windows
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10.2.0
+        with:
+          version: "0.11.29"  # the uv that wrote uv.lock; Python comes from .python-version
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run --frozen pytest -rs
