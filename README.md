@@ -6,6 +6,8 @@ v0: the Sep 16, 2026 press conference, TLT (long-term Treasuries) and IEF (mid-t
 
 Setup: `uv sync`, then copy `.env.example` to `.env` and fill in keys. Run anything that needs keys with `uv run --env-file .env ...`.
 
+Tests: `uv run pytest`. CI runs them on every PR and push to main, but `data/raw` and `data/derived` aren't in git, so the tests that need the real files skip there; run them locally before each PR.
+
 Replay page: `uv run python app.py`, then open http://127.0.0.1:8080. It reads `data/derived/<date>/` and the raw `audio.wav`, and makes no network calls. Click any answer to hear it from its first word and see what each fund's price did 10, 30, 60 and 120 s later.
 
 Known limits (v0):
