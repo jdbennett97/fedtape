@@ -25,11 +25,15 @@ def ns(dt):
     return int(dt.timestamp()) * 10**9
 
 
+def on_date(date, t):
+    """The New York wall-clock time of t (one of the datetimes above) on another event date, as int ns UTC."""
+    return ns(datetime.fromisoformat(date).replace(hour=t.hour, minute=t.minute, tzinfo=ET))
+
+
 def window_ns(date=DATE):
     """The decode and bar window on any event date: 1:45-4:00 PM New York time (the 2:00 PM statement through the
     close), as int ns UTC. FOMC days keep this schedule, so only the date changes."""
-    day = datetime.fromisoformat(date)
-    return tuple(ns(day.replace(hour=t.hour, minute=t.minute, tzinfo=ET)) for t in WINDOW_ET)
+    return tuple(on_date(date, t) for t in WINDOW_ET)
 
 
 WINDOW_NS = window_ns(DATE)

@@ -2,9 +2,11 @@
 
 FOMC press-conference words pinned to second-level market moves. Analysis and education only — not investment advice.
 
-v0: the Sep 16, 2026 press conference, TLT only. Plan and gates: [data/plans/fedtape-v0-plan.md](data/plans/fedtape-v0-plan.md) (earlier versions in `data/plans/archive/`).
+v0: the Sep 16, 2026 press conference, TLT (long-term Treasuries) and IEF (mid-term Treasuries). Plan and gates: [data/plans/fedtape-v0-plan.md](data/plans/fedtape-v0-plan.md) (earlier versions in `data/plans/archive/`).
 
 Setup: `uv sync`, then copy `.env.example` to `.env` and fill in keys. Run anything that needs keys with `uv run --env-file .env ...`.
+
+Replay page: `uv run python app.py`, then open http://127.0.0.1:8080. It reads `data/derived/<date>/` and the raw `audio.wav`, and makes no network calls. Click any answer to hear it from its first word and see what each fund's price did 10, 30, 60 and 120 s later.
 
 Known limits (v0):
 - Prices are IEX-only (one exchange), from IEX HIST. Data provided for free by IEX. By accessing or using IEX Historical Data, you agree to the [IEX Historical Data Terms of Use](https://www.iex.io/legal/hist-data-terms).
