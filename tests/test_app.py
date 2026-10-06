@@ -83,12 +83,34 @@ def test_transcript_text_is_escaped():
 def test_answers_labels_and_first_word(real_model):
     a = real_model["answers"]
     assert [x["label"] for x in a] == ["Opening statement", *[f"Answer {i}" for i in range(1, 17)], "Closing remark"]
+    assert a[-1]["chip"] == "Close"  # Sep 16 turn 53: "Thank you."
     by_turn = {x["turn"]: x for x in a}
     assert by_turn[31]["label"] == "Answer 10" and by_turn[31]["asker"] == "BRIAN CHEUNG"
     words = app.pd.read_parquet(config.DERIVED / DATE / "official_words.parquet")
     for x in a:
         assert x["t_start"] == words.loc[words.turn == x["turn"], "t_audio_start"].iloc[0]  # seek = moves' t0
     assert [x["turn"] for x in a if x["estimated"]] == [3]  # turn 3's first word is interpolated
+
+
+def test_a_press_conference_can_end_on_an_answer():
+    """Only a short last chair turn is a closing remark; a long one is the answer to the last question."""
+    def words_for(turns):
+        rows = [(t.turn, t.role, w, i) for t in turns.itertuples() for i, w in enumerate(t.text.split())]
+        return app.pd.DataFrame({"turn": [r[0] for r in rows], "role": [r[1] for r in rows], "word": [r[2] for r in rows],
+                                 "t_audio_start": [r[0] * 100.0 + r[3] for r in rows],
+                                 "t_audio_end": [r[0] * 100.0 + r[3] + 0.5 for r in rows], "method": "matched"})
+
+    def turns_ending(last_text):
+        return app.pd.DataFrame({"turn": [0, 1, 2, 3, 4], "speaker": ["CHAIR", "R", "CHAIR", "R", "CHAIR"],
+                                 "role": ["chair", "reporter", "chair", "reporter", "chair"],
+                                 "text": ["Good day.", "A question?", "An answer.", "Another question?", last_text]})
+
+    short, long_ = turns_ending("Thank you."), turns_ending(" ".join(["word"] * (app.CLOSING_MAX_WORDS + 1)))
+    assert [a["label"] for a in app.answer_rows(short, words_for(short), 0.0)] == [
+        "Opening statement", "Answer 1", "Closing remark"]
+    rows = app.answer_rows(long_, words_for(long_), 0.0)
+    assert [a["label"] for a in rows] == ["Opening statement", "Answer 1", "Answer 2"] and rows[-1]["asker"] == "R"
+    assert app.turn_labels(long_, rows)[3] == "Question 2"
 
 
 def test_x_values_are_new_york_wall_clock(real_model):
@@ -186,6 +208,58 @@ def test_greyed_and_flagged_look():
     assert p["annotations[1].text"].endswith("(too short)")
 
 
+def test_zero_moves_get_a_label_but_no_arrow():
+    rows = [row(h_s=10, move_c=0.0, move_lo_c=-0.5, move_hi_c=0.5, end_mid=81.0), row(h_s=30, move_c=-1.0, end_mid=80.99)]
+    data = {"quotes": app.pd.DataFrame({"ts_utc_ns": [0], "bid": [80.99], "ask": [81.0]})}
+    p = app.patch(rows, {"t0_ns": 10**18, "end_ns": 10**18}, data, 0, 1.451, ["", ""], 0)
+    assert (p["annotations[1].showarrow"], p["annotations[2].showarrow"]) == (False, True)
+    assert p["annotations[1].text"] == "0.0¢" and p["annotations[1].visible"] is True
+
+
+def test_charts_show_all_the_prices_in_view(real_model):
+    """Every quote state inside a view's x range, including the one standing at its left edge, is inside its y range:
+    the opening view (TLT's dip just after the broadcast was cut off) and each answer's zoom, with its first-word price."""
+    off = real_model["offset_ms"]
+    to_ns = lambda x: (int(app.np.datetime64(x, "ms").astype(app.np.int64)) - off) * 10**6  # noqa: E731
+    for sym, src in instruments.INSTRUMENTS.items():
+        q, s = app.load_symbol(DATE, sym, src)["quotes"], real_model["symbols"][sym]
+        views = [(s["figure"]["layout"]["xaxis"]["range"], s["figure"]["layout"]["yaxis"]["range"], None)]
+        views += [(p["xaxis.range"], p["yaxis.range"], p.get("shapes[3].y0")) for p in s["patches"].values()]
+        for (x0, x1), (y0, y1), base in views:
+            held = app.standing(q, to_ns(x0), to_ns(x1))
+            assert len(held) and held.ts_utc_ns.iloc[0] <= to_ns(x0)
+            assert y0 <= held.bid.min() and held.ask.max() <= y1, (sym, x0)
+            assert base is None or y0 <= base <= y1
+
+
+def test_answer_zoom_keeps_the_first_word_price():
+    """A quiet quote (one update, 20 s before the zoom's left edge) and moves that are all up: the zoom still shows
+    the standing quote and the dashed price-at-first-word line."""
+    t0 = 10**18
+    data = {"quotes": app.pd.DataFrame({"ts_utc_ns": [t0 - 35 * app.NS], "bid": [80.995], "ask": [81.005]})}
+    rows = [row(h_s=h, move_c=6.0, move_lo_c=5.0, move_hi_c=8.0, base_mid=81.0, end_mid=81.06) for h in (10, 30)]
+    lo, hi = app.patch(rows, {"t0_ns": t0, "end_ns": t0}, data, 0, 1.451, ["", ""], 0)["yaxis.range"]
+    assert lo <= 80.995 and 81.08 <= hi
+
+
+def test_statement_label_follows_its_time():
+    q = app.pd.DataFrame({"ts_utc_ns": [10**18], "bid": [80.99], "ask": [81.0]})
+    t = app.pd.DataFrame({"ts_utc_ns": [10**18], "price": [81.0], "size": [100]})
+    a = [{"t0_ns": 10**18, "end_ns": 10**18 + app.NS, "kind": "answer", "chip": "1"}]
+    two_thirty = config.on_date(DATE, config.PRESSER_ET)
+    fig = app.figure("X", "", {"quotes": q, "trades": t}, a, 0, (10**18, 10**18 + app.NS), 1.451, two_thirty,
+                     (10**18 - app.NS, 10**18 + 2 * app.NS))
+    assert fig["layout"]["annotations"][app.SLOT_NOTES]["text"] == "FOMC statement, 2:30 PM"
+
+
+def test_standing_quote():
+    q = app.pd.DataFrame({"ts_utc_ns": [10, 20, 30, 40], "bid": [1, 2, 3, 4], "ask": [2, 3, 4, 5]})
+    assert app.standing(q, 25, 30).ts_utc_ns.tolist() == [20, 30]  # the quote standing at 25, then the update at 30
+    assert app.standing(q, 20, 20).ts_utc_ns.tolist() == [20]
+    assert app.standing(q, 5, 15).ts_utc_ns.tolist() == [10]  # nothing stands before the first quote
+    assert app.standing(q, 1, 5).empty
+
+
 def test_exact_zero_and_missing_moves():
     assert app.direction(row(move_c=0.0, move_lo_c=0.0, move_hi_c=0.0)) == "no change"
     assert app.move_view(row(move_c=0.0, move_lo_c=0.0, move_hi_c=0.0), "", 1.451)[1] == []  # not 'could be zero'
@@ -222,6 +296,7 @@ def test_figure_contract(real_model):
         fig = s["figure"]
         notes, shapes = fig["layout"]["annotations"], fig["layout"]["shapes"]
         assert notes[0]["text"] == app.CHART_LABEL  # Gate 7 label inside the figure, so exports keep it
+        assert notes[app.SLOT_NOTES]["text"] == "FOMC statement, 2:00 PM"  # from config.STATEMENT_ET, not typed in
         assert shapes[0]["visible"] is False and shapes[0]["yref"] == "paper"  # Step 6b's cursor slot
         assert [tr["type"] for tr in fig["data"]] == ["scattergl"] * 4  # cheap Plotly.relayout for the 6b cursor
         for tr in fig["data"]:
@@ -261,19 +336,54 @@ def test_source_rules():
     assert "ui.audio(AUDIO_URL)" in SRC  # a URL string: ui.audio(Path) makes a route NiceGUI deletes when a tab closes
 
 
+def copy_derived(tmp_path, monkeypatch, files=("bars_TLT.parquet", "moves_TLT.parquet", "trades_TLT_iex.parquet",
+                                                "quotes_TLT_iex.parquet")):
+    src, dst = config.DERIVED / DATE, tmp_path / DATE
+    dst.mkdir()
+    for f in ("turns.parquet", "official_words.parquet", "anchor.json", "bars_stats.json", *files):
+        shutil.copy(src / f, dst / f)
+    monkeypatch.setattr(config, "DERIVED", tmp_path)
+    return src, dst
+
+
+def test_copied_files_build(tmp_path, monkeypatch, real_model):
+    copy_derived(tmp_path, monkeypatch)  # the control for the stale-file tests below
+    assert app.build_model(DATE, {"TLT": "iex_hist"})["symbols"]["TLT"]["cards"]
+
+
 @pytest.mark.parametrize("shift_ms", [2, 2000])
 def test_stale_moves_file_fails_loudly(tmp_path, monkeypatch, real_model, shift_ms):
-    src = config.DERIVED / DATE
-    dst = tmp_path / DATE
-    dst.mkdir()
-    for f in ("turns.parquet", "official_words.parquet", "anchor.json", "bars_TLT.parquet", "trades_TLT_iex.parquet",
-              "quotes_TLT_iex.parquet"):
-        shutil.copy(src / f, dst / f)
+    src, dst = copy_derived(tmp_path, monkeypatch)
     m = app.pd.read_parquet(src / "moves_TLT.parquet")
-    m["t0"] = m["t0"] + app.pd.Timedelta(milliseconds=shift_ms)  # as if built from an older anchor or words
+    m["t0"] = m["t0"] + app.pd.Timedelta(milliseconds=shift_ms)  # a moves file that isn't the one build wrote
     m.to_parquet(dst / "moves_TLT.parquet", index=False)
-    monkeypatch.setattr(config, "DERIVED", tmp_path)
     with pytest.raises(ValueError, match="re-run `uv run python bars.py`"):
+        app.build_model(DATE, {"TLT": "iex_hist"})
+
+
+@pytest.mark.parametrize("changed", ["anchor", "quotes_TLT"])
+def test_inputs_changed_since_the_build_fail_loudly(tmp_path, monkeypatch, real_model, changed):
+    """A new anchor that keeps air_t0 (so every t0 still matches) but changes uncertainty_s, or a re-decoded quote file:
+    the moves would be computed from the old inputs, so the page refuses to start."""
+    _, dst = copy_derived(tmp_path, monkeypatch)
+    if changed == "anchor":
+        anchor = json.loads((dst / "anchor.json").read_text())
+        anchor["uncertainty_s"] = 1.2
+        (dst / "anchor.json").write_text(json.dumps(anchor))
+    else:
+        q = app.pd.read_parquet(dst / "quotes_TLT_iex.parquet")
+        q.iloc[:-1].to_parquet(dst / "quotes_TLT_iex.parquet", index=False)
+    with pytest.raises(ValueError, match=rf"\({changed} changed since\): re-run `uv run python bars.py`"):
+        app.build_model(DATE, {"TLT": "iex_hist"})
+
+
+def test_turns_out_of_airing_order_fail_loudly(tmp_path, monkeypatch, real_model):
+    _, dst = copy_derived(tmp_path, monkeypatch)
+    words = app.pd.read_parquet(dst / "official_words.parquet")
+    words.loc[words.turn == 2, "t_audio_start"] -= 10_000  # turn 2 now starts before turn 1
+    words.to_parquet(dst / "official_words.parquet", index=False)
+    monkeypatch.setattr(app, "check_built", lambda *a: None)  # (the words changed, so the hash check would stop it first)
+    with pytest.raises(ValueError, match="turn 2 starts before turn 1"):
         app.build_model(DATE, {"TLT": "iex_hist"})
 
 
@@ -295,6 +405,20 @@ def click_js(element):
             if listener.type == "click"][0]
 
 
+def scripts(sent):
+    return [msg[2]["code"] for msg in sent if msg[1] == "run_javascript"]
+
+
+async def until(sent, done, timeout_s=10.0):
+    """Wait until the click's messages are out (the outbox loop runs every 0.01 s, but a loaded machine is slower), then
+    a little longer, so an extra message would be caught too."""
+    for _ in range(int(timeout_s / 0.01)):
+        if done(scripts(sent)):
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+
+
 @pytest.mark.anyio
 async def test_every_answer_seeks_then_plays(user, real_model):
     app.setup(DATE)
@@ -309,10 +433,13 @@ async def test_every_answer_seeks_then_plays(user, real_model):
             js = click_js(user.find(marker=marker).elements.pop())
             seek, play = f"getHtmlElement({audio.id}); a.currentTime = {a['t_start']};", "a.play()"
             assert seek in js and play in js and js.index(seek) < js.index(play) < js.index("emit()"), (marker, js)
+            # a failed play() is reported, except AbortError (the next click cut it short)
+            assert "err.name !== 'AbortError'" in js and "emitEvent('ft_audio_failed', err.name)" in js
         sent.clear()
         user.find(marker=f"answer-{a['turn']}").click()  # runs the Python handler only
-        await asyncio.sleep(0.12)  # the outbox loop runs every 0.01 s
-        codes = [msg[2]["code"] for msg in sent if msg[1] == "run_javascript"]
+        await until(sent, lambda c: sum("relayout" in x for x in c) >= len(real_model["symbols"])
+                    and any("innerWidth" in x for x in c))
+        codes = scripts(sent)
         assert not any('"seek"' in c or '"play"' in c for c in codes), "a second seek from the server"
         assert sum("relayout" in c for c in codes) == len(real_model["symbols"])
         for msg in sent:
@@ -340,9 +467,18 @@ async def test_rail_chip_also_scrolls_to_the_answer(user, real_model):
     await user.open("/")
     sent = record(user)
     user.find(marker="chip-31").click()
-    await asyncio.sleep(0.12)
-    codes = [msg[2]["code"] for msg in sent if msg[1] == "run_javascript"]
-    assert any("scrollIntoView" in c for c in codes)
+    await until(sent, lambda c: any("scrollIntoView" in x for x in c))
+    assert any("scrollIntoView" in c for c in scripts(sent))
+
+
+@pytest.mark.anyio
+async def test_a_failed_play_is_reported(user, real_model):
+    app.setup(DATE)
+    await user.open("/")
+    layout = user.client.layout  # what the browser's emitEvent('ft_audio_failed', err.name) sends
+    listener = next(k for k, v in layout._event_listeners.items() if v.type == "ft_audio_failed")
+    user.client.handle_event({"id": layout.id, "listener_id": listener, "args": [json.dumps("NotAllowedError")]})
+    await user.should_see("The audio didn't start (NotAllowedError)")
 
 
 @pytest.mark.anyio
@@ -384,14 +520,13 @@ async def test_audio_is_served_with_range_requests(user):
 @pytest.mark.anyio
 async def test_another_instrument_adds_a_panel_with_no_code_change(user, tmp_path, monkeypatch, real_model):
     """Gate 6a-4 in miniature: a symbol with no ABOUT entry, served from copies of TLT's files."""
-    src, dst = config.DERIVED / DATE, tmp_path / DATE
-    dst.mkdir()
-    for f in ("turns.parquet", "official_words.parquet", "anchor.json"):
-        shutil.copy(src / f, dst / f)
+    src, dst = copy_derived(tmp_path, monkeypatch, files=())
     for kind in ("bars_{}.parquet", "moves_{}.parquet", "trades_{}_iex.parquet", "quotes_{}_iex.parquet"):
         for s in ("TLT", "ZZZ"):
             shutil.copy(src / kind.format("TLT"), dst / kind.format(s))
-    monkeypatch.setattr(config, "DERIVED", tmp_path)
+    stats = json.loads((dst / "bars_stats.json").read_text())  # as if bars.py had built ZZZ from those copies
+    stats["inputs"] |= {f"{kind}_ZZZ": stats["inputs"][f"{kind}_TLT"] for kind in ("trades", "quotes")}
+    (dst / "bars_stats.json").write_text(json.dumps(stats))
     monkeypatch.setattr(instruments, "INSTRUMENTS", {"TLT": "iex_hist", "ZZZ": "iex_hist"})
     app.model.cache_clear()
     try:
@@ -401,9 +536,10 @@ async def test_another_instrument_adds_a_panel_with_no_code_change(user, tmp_pat
         fig = user.find(marker="plot-ZZZ").elements.pop().figure
         assert fig["layout"]["title"]["text"] == "<b>ZZZ</b>"  # no ABOUT entry: the bare ticker
         assert fig["layout"]["annotations"][0]["text"] == app.CHART_LABEL
+        await user.should_see("see what TLT and ZZZ did in the seconds after")  # the header names what's charted
         sent = record(user)
         user.find(marker="answer-31").click()
-        await asyncio.sleep(0.12)
-        assert sum("relayout" in m[2]["code"] for m in sent if m[1] == "run_javascript") == 2
+        await until(sent, lambda c: sum("relayout" in x for x in c) >= 2)
+        assert sum("relayout" in c for c in scripts(sent)) == 2
     finally:
         app.model.cache_clear()

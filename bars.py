@@ -343,10 +343,11 @@ def compute(trades, quotes, words, anchor, window_ns):
     return b, m, s
 
 
-def input_paths(date=config.DATE):
+def input_paths(date=config.DATE, instruments=None):
+    """The files a build reads, by the names bars_stats.json records their sha256 under."""
     out = config.DERIVED / date
     paths = {"official_words": out / "official_words.parquet", "anchor": out / "anchor.json"}
-    for sym, src in INSTRUMENTS.items():
+    for sym, src in (INSTRUMENTS if instruments is None else instruments).items():
         paths |= {f"{kind}_{sym}": p for kind, p in READERS[src].paths(sym, date).items()}
     return paths
 

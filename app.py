@@ -72,12 +72,12 @@ def signed(v, digits=1):
     return ("0." + "0" * digits if float(s) == 0 else s).replace("-", "−")
 
 
-def horizon(h):
-    return f"+{h // 60} min" if h >= 60 and h % 60 == 0 else f"+{h} s"
-
-
 def horizon_words(h):
     return f"{h // 60} min" if h >= 60 and h % 60 == 0 else f"{h} s"
+
+
+def horizon(h):
+    return "+" + horizon_words(h)
 
 
 def duration(seconds):
@@ -103,11 +103,12 @@ def word_spans(turns, words):
         starts, given = toks.t_audio_start.to_numpy(), toks.word.tolist()
         k, spans = 0, []
         for w in t.text.split():
-            n = len(align.normalize(w))
+            mine = align.normalize(w)
+            n = len(mine)
             if n == 0:
                 spans.append(f'<span class="w0">{html.escape(w)}</span>')
                 continue
-            if align.normalize(w) != given[k:k + n]:
+            if mine != given[k:k + n]:
                 raise ValueError(f"turn {t.turn}: display word {w!r} doesn't match official tokens {given[k:k + n]}")
             spans.append(f'<span class="w" data-t="{starts[k]:.2f}">{html.escape(w)}</span>')
             k += n
@@ -117,15 +118,21 @@ def word_spans(turns, words):
     return out
 
 
+CLOSING_MAX_WORDS = 20  # a closing remark is a thank-you (Sep 16: "Thank you."); a last answer is far longer
+
+
 def answer_rows(turns, words, air_t0):
-    """The chair turns with their labels: the first is the opening statement, the last the closing remark, the rest
-    are numbered answers. Each carries the reporter who asked (the nearest earlier reporter turn)."""
+    """The chair turns with their labels: the first is the opening statement, the last is the closing remark when it is
+    short (a press conference can also end on an answer), the rest are numbered answers. Each carries the reporter who
+    asked (the nearest earlier reporter turn)."""
     ans = bars.answers(words, air_t0)
     n = len(ans)
+    size = turns.set_index("turn").text.str.split().str.len()
     rows = []
     for i, a in enumerate(ans.itertuples()):
         earlier = turns[(turns.turn < a.turn) & (turns.role == "reporter")]
-        kind = "opening" if i == 0 else "closing" if i == n - 1 and n > 1 else "answer"
+        closing = i == n - 1 and n > 1 and size[a.turn] <= CLOSING_MAX_WORDS
+        kind = "opening" if i == 0 else "closing" if closing else "answer"
         label = {"opening": "Opening statement", "closing": "Closing remark"}.get(kind, f"Answer {i}")
         chip = {"opening": "Opening", "closing": "Close"}.get(kind, str(i))
         rows.append({"turn": int(a.turn), "kind": kind, "label": label, "chip": chip,
@@ -170,12 +177,11 @@ def direction(row):
 
 def move_view(row, into, u):
     """(row classes, pills, sentence keys) for one move: the single place that decides how it looks."""
-    pills, keys = [], []
-    missing = bool(row.get("reason"))
-    grey = bool(row["below_anchor_resolution"]) or missing
-    if missing:  # no price: nothing else about the move means anything
+    if row.get("reason"):  # no price: nothing else about the move means anything
         return "mv-row mv-grey", [("grey", row["reason"])], ["missing"]
-    if row["below_anchor_resolution"]:
+    pills, keys = [], []
+    grey = bool(row["below_anchor_resolution"])
+    if grey:
         pills.append(("grey", "too short to time"))
         keys.append("grey")
     if row["crosses_next_turn"]:
@@ -292,6 +298,13 @@ def steps(ts_ns, values, offset_ms, unit="ms"):
     return xts(np.asarray(ts_ns)[keep], offset_ms, unit), [round(float(v), 4) for v in values[keep]]
 
 
+def standing(q, lo_ns, hi_ns):
+    """The quotes that set the price over [lo_ns, hi_ns]: the one standing at lo_ns plus every update up to hi_ns."""
+    ts = q.ts_utc_ns.to_numpy()
+    first = max(int(np.searchsorted(ts, lo_ns, side="right")) - 1, 0)
+    return q.iloc[first:int(np.searchsorted(ts, hi_ns, side="right"))]
+
+
 def figure(sym, about, data, answers, offset_ms, on_air, u, statement, window):
     """The chart for one instrument as a plain dict, built once. shapes[0..7] and annotations[0..5] are slots that
     a click fills through Plotly.relayout; shapes[0] is kept for Step 6b's cursor. Every series is drawn from the exact
@@ -301,16 +314,16 @@ def figure(sym, about, data, answers, offset_ms, on_air, u, statement, window):
     bx, by = steps(q.ts_utc_ns, q.bid, offset_ms)
     ax, ay = steps(q.ts_utc_ns, q.ask, offset_ms)
 
-    def y_range(lo_ns, hi_ns):
-        held = q[(q.ts_utc_ns >= lo_ns) & (q.ts_utc_ns <= hi_ns)]
+    def y_range(lo_ns, hi_ns):  # over the x range shown (from the broadcast alone, TLT's dip after it was cut off)
+        held = standing(q, lo_ns, hi_ns)
         if held.empty:
             return [0, 1]
         return [round(float(held.bid.min()) - 0.02, 4), round(float(held.ask.max()) + 0.02, 4)]
 
-    y_air, y_all = y_range(*on_air), y_range(*window)
     last_end = max(a["t0_ns"] for a in answers) + 120 * NS
-    x_air = [xt(on_air[0] - 65 * NS, offset_ms), xt(max(on_air[1], last_end) + 50 * NS, offset_ms)]
-    x_all = [xt(window[0], offset_ms), xt(window[1], offset_ms)]
+    air = (on_air[0] - 65 * NS, max(on_air[1], last_end) + 50 * NS)
+    x_air, x_all = [xt(ns, offset_ms) for ns in air], [xt(ns, offset_ms) for ns in window]
+    y_air, y_all = y_range(*air), y_range(*window)
     slot_line = {"type": "line", "xref": "x", "yref": "y", "x0": x_air[0], "x1": x_air[0], "y0": y_air[0], "y1": y_air[0],
                  "visible": False, "line": {"color": INK, "width": 1}}
     band = dict(slot_line, type="rect", yref="paper", y0=0, y1=1, line={"width": 0}, layer="below")
@@ -333,7 +346,7 @@ def figure(sym, about, data, answers, offset_ms, on_air, u, statement, window):
     notes.append({"text": f"first word ±{u:.2f} s", "xref": "x", "yref": "paper", "x": x_air[0], "y": 0,
                   "yanchor": "bottom", "xanchor": "left", "showarrow": False, "visible": False,
                   "font": {"size": 10, "color": "#534AB7"}})  # 5
-    notes.append({"text": "FOMC statement, 2:00 PM", "xref": "x", "yref": "paper", "x": xt(statement, offset_ms),
+    notes.append({"text": f"FOMC statement, {et(statement, seconds=False)}", "xref": "x", "yref": "paper", "x": xt(statement, offset_ms),
                   "y": 0.9, "yanchor": "top", "xanchor": "left", "showarrow": False,
                   "font": {"size": 10, "color": "#888780"}})
     for a in answers:
@@ -390,12 +403,10 @@ def patch(rows, answer, data, offset_ms, u, intos, n_labels):
     """The Plotly.relayout keys (dotted paths only) that show one answer on one chart; it also turns the answer tags
     back on after the 'Whole afternoon' button hid them."""
     t0, end = answer["t0_ns"], answer["end_ns"]
-    q = data["quotes"]
     lo_ns, hi_ns = t0 - 15 * NS, t0 + 135 * NS
-    win = q[(q.ts_utc_ns >= lo_ns) & (q.ts_utc_ns <= hi_ns)]
+    win = standing(data["quotes"], lo_ns, hi_ns)  # includes the quote standing at t0, so the first-word price too
     ok = [r for r in rows if not r.get("reason")]
-    ys = list(win.bid) + list(win.ask) + [r["base_mid"] + r["move_lo_c"] / 100 for r in ok] + \
-        [r["base_mid"] + r["move_hi_c"] / 100 for r in ok]
+    ys = list(win.bid) + list(win.ask) + [r["base_mid"] + r[k] / 100 for r in ok for k in ("move_lo_c", "move_hi_c")]
     y0, y1 = (min(ys) - 0.015, max(ys) + 0.015) if ys else (0, 1)
     if y1 - y0 < 0.10:
         mid = (y0 + y1) / 2
@@ -429,6 +440,7 @@ def patch(rows, answer, data, offset_ms, u, intos, n_labels):
               f"annotations[{1 + k}].text": f"{signed(r['move_c'])}¢" + (" (too short)" if "mv-grey" in cls else ""),
               # the label sits at the arrow's tail: put it on the side away from the arrow so it doesn't hide it
               f"annotations[{1 + k}].yanchor": "top" if r["end_mid"] > r["base_mid"] else "bottom",
+              f"annotations[{1 + k}].showarrow": bool(r["move_c"]),  # a 0.0¢ arrow is just a head pointing nowhere
               f"annotations[{1 + k}].arrowcolor": color, f"annotations[{1 + k}].font.color": color,
               f"annotations[{1 + k}].visible": True}
     return p
@@ -449,9 +461,26 @@ def load_symbol(date, sym, src):
             "quotes": quotes}
 
 
+def check_built(date, symbols):
+    """The moves files come from the current inputs. bars.py records each input's sha256 in bars_stats.json, so a new
+    anchor (even one that only changes uncertainty_s), re-aligned words or a re-decoded quote file fails here, loudly,
+    instead of showing moves computed from the old ones."""
+    out = config.DERIVED / date
+    paths = {"bars_stats": out / "bars_stats.json", **bars.input_paths(date, symbols)}
+    missing = [p.name for p in paths.values() if not p.exists()]
+    if missing:
+        raise FileNotFoundError(f"{', '.join(missing)} not built: run `uv run python iex.py`, then `uv run python bars.py`")
+    built = json.loads(paths.pop("bars_stats").read_text())["inputs"]
+    changed = [name for name, p in paths.items() if built.get(name) != fetch.sha256(p)]
+    if changed:
+        raise ValueError(f"the moves files were built from older inputs ({', '.join(changed)} changed since): "
+                         "re-run `uv run python bars.py`")
+
+
 def build_model(date, symbols):
     """Everything the page shows, computed once from data/derived/<date>/ (pure apart from reading those files)."""
     out = config.DERIVED / date
+    check_built(date, symbols)
     turns = pd.read_parquet(out / "turns.parquet")
     words = pd.read_parquet(out / "official_words.parquet")
     anchor = bars.check_anchor(json.loads((out / "anchor.json").read_text()))
@@ -459,19 +488,22 @@ def build_model(date, symbols):
     offset = et_offset_ms(date)
     answers = answer_rows(turns, words, anchor["air_t0"])
     names = turn_labels(turns, answers)
-    first = words.groupby("turn").t_audio_start.min()
-    turn_ids = first.index.to_numpy()
-    turn_start_ns = air0 + np.rint(first.to_numpy() * NS).astype(np.int64)
+    starts = words.groupby("turn", sort=True).t_audio_start.first()  # a turn starts at its first word, as t0 does
+    turn_ids = starts.index.to_numpy()
+    turn_start_ns = air0 + np.rint(starts.to_numpy() * NS).astype(np.int64)
+    if (np.diff(turn_start_ns) < 0).any():  # runs_into binary-searches these, so they must be in airing order
+        k = int(np.flatnonzero(np.diff(turn_start_ns) < 0)[0])
+        raise ValueError(f"official_words: turn {turn_ids[k + 1]} starts before turn {turn_ids[k]}, so the page can't "
+                         "tell which turn is airing; check the alignment (align.py)")
     on_air = (air0 + round(words.t_audio_start.min() * NS), air0 + round(words.t_audio_end.max() * NS))
-    statement = config.ns(datetime.fromisoformat(date).replace(hour=config.STATEMENT_ET.hour,
-                                                              minute=config.STATEMENT_ET.minute, tzinfo=config.ET))
+    statement = config.on_date(date, config.STATEMENT_ET)
     model = {"date": date, "u": u, "air0_ns": air0, "offset_ms": offset, "turns": turns, "answers": answers,
              "spans": word_spans(turns, words), "on_air": on_air, "symbols": {}}
     for sym, src in symbols.items():
         data = load_symbol(date, sym, src)
         m = data["moves"]
         about = instruments.ABOUT.get(sym, "")
-        for a in answers:  # a moves file built from older words or anchor fails here, loudly
+        for a in answers:  # and the moves file is the one that build wrote (its t0s match), checked loudly too
             t0 = m.loc[m.turn == a["turn"], "t0"]
             if t0.empty or abs(int(t0.iloc[0].value) - a["t0_ns"]) > 10**6:
                 raise ValueError(f"moves_{sym}.parquet doesn't match the current anchor and words (turn {a['turn']}): "
@@ -636,16 +668,23 @@ def root(date):
     def play_here(t):
         """Seek, then play, in the browser inside the click itself: playback starts in tens of ms, before the server
         round trip and the redraw of the cards and charts (Gate 6a measured up to 0.83 s through Python), and the user
-        gesture lets play() through. emit() then runs select() for the panels."""
+        gesture lets play() through. emit() then runs select() for the panels. A play() that fails (other than being
+        cut short by the next click, AbortError) is logged and reported on the page."""
         return (f"(e) => {{ const a = getHtmlElement({audio.id}); a.currentTime = {t}; "
-                "a.play().catch(() => {}); emit(); }")
+                "a.play().catch((err) => { if (err.name !== 'AbortError') { console.warn('fedtape: audio did not start', "
+                "err); emitEvent('ft_audio_failed', err.name); } }); emit(); }")
+
+    ui.on("ft_audio_failed", lambda e: ui.notify(f"The audio didn't start ({e.args}). Try the play button on the "
+                                                 "player.", type="warning"))
+    day = datetime.fromisoformat(date)
+    syms = list(m["symbols"])
+    funds = " and ".join([", ".join(syms[:-1]), syms[-1]] if len(syms) > 1 else syms)
     with page:
         with ui.element("div").classes("ft-top"):
-            ui.html('<div class="ft-title">fedtape · FOMC press conference, '
-                    f'{datetime.fromisoformat(date):%a %b} {datetime.fromisoformat(date).day} '
-                    f'{datetime.fromisoformat(date).year}</div><div class="ft-sub">Hear what the Fed Chair said and see '
-                    'what bond-fund prices did in the seconds after. Click any answer to start. All times are US '
-                    'Eastern (ET), as aired.</div>', sanitize=False)
+            ui.html(f'<div class="ft-title">fedtape · FOMC press conference, {day:%a %b} {day.day} {day.year}</div>'
+                    f'<div class="ft-sub">Hear what the Fed Chair said and see what {html.escape(funds)} did in the '
+                    'seconds after. Click any answer to start. All times are US Eastern (ET), as aired.</div>',
+                    sanitize=False)
             with ui.element("div").classes("ft-row"):
                 audio = ui.audio(AUDIO_URL).style("height:36px;min-width:360px").mark("audio")
                 now = ui.html('<span class="ft-now">Now: —</span>', sanitize=False).mark("now")
