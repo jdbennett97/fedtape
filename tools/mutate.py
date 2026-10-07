@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 from mutants import EQUIVALENT, MUTANTS, TESTS  # noqa: E402
 
+TIMEOUT_S = 900  # a mutant that hangs the tests counts as caught: CI would fail it on its own timeout
+
 
 def apply(src, old, new):
     """The source with `old` replaced by `new`, which must match exactly once; and the line it starts on."""
@@ -51,9 +53,13 @@ def run(mutant, work, files):
             return {"id": mid, "file": file, "what": what, "stale": str(e)}
         (d / file).write_text(out, encoding="utf-8", newline="")
     t = time.time()
-    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-                        "-o", f"pythonpath={d.as_posix()} .", *TESTS], cwd=ROOT, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=900)
+    try:
+        r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+                            "-o", f"pythonpath={d.as_posix()} .", *TESTS], cwd=ROOT, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=TIMEOUT_S)
+    except subprocess.TimeoutExpired:  # one hung mutant must not take the whole run's results with it
+        return {"id": mid, "file": file, "line": line, "what": what, "caught": True,
+                "by": f"timed out after {TIMEOUT_S} s", "secs": TIMEOUT_S}
     failed = re.findall(r"^(?:FAILED|ERROR) (\S+)", r.stdout + r.stderr, re.M)
     return {"id": mid, "file": file, "line": line, "what": what, "caught": r.returncode != 0,
             "by": failed[0] if failed else "", "secs": round(time.time() - t, 1)}
@@ -70,7 +76,8 @@ def main(argv=None):
         sys.exit(f"no such mutant: {', '.join(sorted(unknown))}")
     todo = [m for m in MUTANTS if not args.ids or m[0] in args.ids]
     files = sorted({m[1] for m in MUTANTS})
-    with tempfile.TemporaryDirectory(prefix="fedtape-mutate-") as tmp:
+    # Windows can't delete a file a straggling process still holds: leave it in the temp folder rather than lose the run
+    with tempfile.TemporaryDirectory(prefix="fedtape-mutate-", ignore_cleanup_errors=True) as tmp:
         work = Path(tmp)
         control = run(None, work, files)
         if control["caught"]:

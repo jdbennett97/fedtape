@@ -811,8 +811,8 @@ def root(date):
         ui.run_javascript(f"if (window.matchMedia({json.dumps(NARROW)}).matches) {{ {narrow} }}"  # below the sticky bar
                           + (f" else getHtmlElement({cards[turn].id}){go};" if from_rail else ""))
 
-    hooks = {"air_t0_ms": m["air0_ns"] // 10**6, "et_offset_ms": m["offset_ms"], "u": m["u"],
-             "u_text": f"±{m['u']:.2f} s", "audio": audio.id, "now": now.id,
+    hooks = {"air_t0_ms": m["air0_ns"] // 10**6, "et_offset_ms": m["offset_ms"], "u_text": f"±{m['u']:.2f} s",
+             "audio": audio.id, "now": now.id,
              "plots": {sym: p.id for sym, p in plots.items()}, "band": BAND, "y_pad": Y_PAD, "y_min": Y_MIN_SPAN,
              "narrow": NARROW}
     ui.add_head_html(f"<script>window.FT = {json.dumps(hooks)};</script>")  # what sync.js reads

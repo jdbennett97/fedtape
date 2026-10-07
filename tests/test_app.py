@@ -20,6 +20,7 @@ import app
 import bars
 import config
 import instruments
+from conftest import first_token_starts
 
 DATE = config.DATE
 SRC = Path(app.__file__).read_text(encoding="utf-8")
@@ -56,19 +57,6 @@ class Spans(HTMLParser):
 
 
 # ---------------------------------------------------------------- what the page shows (pure)
-
-def first_token_starts(model, words):
-    """The audio start of each display word's FIRST official token, in page order (as word_spans maps them)."""
-    out = []
-    for t in model["turns"].itertuples():
-        starts, k = words.loc[words.turn == t.turn, "t_audio_start"].tolist(), 0
-        for w in t.text.split():
-            n = len(app.align.normalize(w))
-            if n:
-                out.append(starts[k])
-                k += n
-    return out
-
 
 def test_word_spans_cover_every_official_token(real_model):
     words = app.pd.read_parquet(config.DERIVED / DATE / "official_words.parquet")
@@ -633,7 +621,7 @@ async def test_page_references_only_local_assets(user, real_model):
     stray = set(re.findall(r"https?://[^\s\"'<>)\\]+", page)) - links  # anywhere: scripts, styles, figure JSON
     assert not stray, stray
     hooks = json.loads(re.search(r"window\.FT = (\{.*?\});</script>", page).group(1))  # what sync.js reads
-    assert set(hooks["plots"]) == set(real_model["symbols"]) and hooks["u"] == real_model["u"]
+    assert set(hooks["plots"]) == set(real_model["symbols"]) and "u" not in hooks  # u_text is what sync.js prints
     assert hooks["et_offset_ms"] == real_model["offset_ms"] and hooks["u_text"] == f"±{real_model['u']:.2f} s"
     assert hooks["air_t0_ms"] == real_model["air0_ns"] // 10**6 and isinstance(hooks["air_t0_ms"], int)  # exact ms
     assert hooks["band"] == list(app.BAND) and hooks["narrow"] == app.NARROW and app.NARROW in app.CSS

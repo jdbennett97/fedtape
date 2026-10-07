@@ -1,10 +1,11 @@
-"""Step 6b: sync.js's pure helpers, run under node and checked against Python's own formatting and data.
+"""Step 6b: sync.js under node, checked against Python's own formatting and data.
 
 uv run pytest tests/test_sync_js.py
-The helpers decide what Gate 6b-1 compares: which word is highlighted at a given audio time, the cursor's x value and
-the UTC and ET the Now line prints. Each is checked here against app.py (utc_clock, et, xts, patch's price padding) on
-every word of the real transcript. Skips when node isn't installed; the browser half of sync.js is checked live with
-tools/gate6b_check.js.
+The pure helpers decide what Gate 6b-1 compares: which word is highlighted at a given audio time, the cursor's x value
+and the UTC and ET the Now line prints. Each is checked here against app.py (utc_clock, et, xts, patch's price padding)
+on every word of the real transcript. The browser half (highlight, cursors, Now line, following, page turns, keys and
+scroll events) runs on a fake page, tests/sync_page.js. Skips when node isn't installed; tools/gate6b_check.js is the
+live check in a real browser.
 """
 import bisect
 import json
@@ -18,6 +19,7 @@ import pytest
 
 import app
 import config
+from conftest import first_token_starts
 
 NODE = shutil.which("node")
 SYNC = Path(app.__file__).with_name("sync.js")
@@ -40,7 +42,7 @@ process.stdin.on('end', () => {
 
 def run(calls, refs=None):
     r = subprocess.run([NODE, "-e", DRIVER, str(SYNC)], input=json.dumps({"calls": calls, "refs": refs or {}}),
-                       capture_output=True, text=True, encoding="utf-8", check=True)
+                       capture_output=True, text=True, encoding="utf-8", check=True, timeout=60)  # a loop that never ends
     return json.loads(r.stdout)
 
 
@@ -56,14 +58,7 @@ def page_words(model):
     """(data-t string, the word's UTC in ns) for every word on the page, in page order."""
     words = app.pd.read_parquet(config.DERIVED / config.DATE / "official_words.parquet")
     shown = re.findall(r'data-t="([^"]+)"', "".join(model["spans"][t] for t in model["turns"].turn))
-    firsts = []
-    for t in model["turns"].itertuples():
-        starts, k = words.loc[words.turn == t.turn, "t_audio_start"].tolist(), 0
-        for w in t.text.split():
-            n = len(app.align.normalize(w))
-            if n:
-                firsts.append(model["air0_ns"] + round(starts[k] * app.NS))
-                k += n
+    firsts = [model["air0_ns"] + round(t * app.NS) for t in first_token_starts(model, words)]
     assert len(shown) == len(firsts)
     return shown, firsts
 
@@ -226,7 +221,7 @@ AIR_MS, OFF, U = 1_789_583_421_913, app.et_offset_ms(config.DATE), 1.451
 TS = ["0.500", "1.001"] + [f"{1.5 + 0.5 * i:.3f}" for i in range(28)] + [f"{18.0 + 0.5 * i:.3f}" for i in range(10)]
 LABELS = ["Opening statement"] * 10 + ["Question 1 · JANE DOE"] * 10 + ["Answer 1"] * 20
 J, GAP, FAR = 24, 29, 34  # the page turns between words J and J + 1; GAP + 1 follows a 3 s pause; FAR is 7.5 s after J
-PAGE_FT = {"air_t0_ms": AIR_MS, "et_offset_ms": OFF, "u": U, "u_text": f"±{U:.2f} s", "audio": 5, "now": 6,
+PAGE_FT = {"air_t0_ms": AIR_MS, "et_offset_ms": OFF, "u_text": f"±{U:.2f} s", "audio": 5, "now": 6,
            "plots": {"TLT": 7, "IEF": 8}, "band": list(app.BAND), "y_pad": app.Y_PAD, "y_min": app.Y_MIN_SPAN,
            "narrow": app.NARROW}
 
@@ -308,7 +303,7 @@ def test_page_seeks_and_jumps_never_turn_the_page(page):
 def test_page_follow_and_the_button(page):
     f = page["follow"]
     third = round(FAR * 20 - 200 / 3)  # the word a third of the way down the column (20 px lines, 200 px tall)
-    assert f["scrolled_to"] == [third]
+    assert f["scrolled_to"] == [third] and f["following_after_own_scroll"] is True
     assert f["after_wheel"] == {"following": False, "pill_hidden": False, "arrow": "↓ Back to the current word"}
     assert f["arrow_when_above"] == "↑ Back to the current word"  # the reader scrolled past it
     assert f["arrow_after_word_moves"] == "↓ Back to the current word"  # playback carried the word back below
@@ -335,3 +330,20 @@ def test_page_stacked_layout_never_follows(page):
 def test_page_backstops(page):
     assert page["timeupdate"] == [10]  # no animation frames (a hidden tab): timeupdate still moves the highlight
     assert page["late_chart"] == {"before": 0, "x": iso(word_wall_ms(5))}  # a chart drawn late still gets its cursor
+
+
+def test_page_any_other_scroll_of_the_transcript_is_the_readers(page):
+    """Code review 2026-10-06: Tab to a button further down, find in page or middle-click autoscroll move the column
+    with no wheel, touch or scroll key, and following used to pull it straight back. A scroll the page isn't making
+    itself now stops following; its own follow scroll, a chip click's scrollIntoView after a seek, and a resize don't."""
+    assert page["scroll_events"] == {
+        "later_with_no_input": False, "during_own_follow_scroll": True, "own_scroll_landing_late": True,
+        "just_after_a_seek": True,
+        "well_after_a_seek": False, "just_after_a_resize": True, "button_shown": True,
+    }
+
+
+def test_page_a_word_outside_any_turn_doesnt_stop_the_sync(page):
+    k = len(TS) - 1
+    assert page["orphan"] == {"lit": [k], "now": f"Now: {app.et(word_utc_ns(k))} ET ±1.45 s · "
+                                                 f"{app.utc_clock(word_utc_ns(k))} UTC"}

@@ -8,6 +8,8 @@ const fs = require('fs');
 const SYNC = process.argv[2];
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const LINE = 20, COL_TOP = 100, COL_H = 200, COL_W = 300;  // every word on its own 20 px line; 10 lines in view
+let clock = 0;  // performance.now(), moved on by hand (sync.js times its own scrolls and quiet windows with it)
+Object.defineProperty(global, 'performance', { value: { now: () => clock }, configurable: true, writable: true });
 
 class Node {
   constructor(tag, { cls = [], attrs = {}, dataset = {} } = {}) {
@@ -58,9 +60,9 @@ function matchOne(node, s) {  // tag, .class and [attr] compounds: all sync.js a
   return true;
 }
 
-function load({ narrow = false, ready = null, range = input.range } = {}) {
+function load({ narrow = false, ready = null, range = input.range, orphan = false } = {}) {
   const ft = JSON.parse(JSON.stringify(input.ft));
-  const raf = [], relayouts = [], docListeners = {};
+  const raf = [], relayouts = [], docListeners = {}, winListeners = {};
   const html = new Node('html'), body = new Node('body'), layout = new Node('div', { cls: ['q-layout'] });
   const col = new Node('div', { cls: ['ft-col'] }), charts = new Node('div', { cls: ['ft-col'] });
   html.append(body.append(layout.append(col, charts.append(new Node('div', { cls: ['ft-chart'] })))));
@@ -68,10 +70,17 @@ function load({ narrow = false, ready = null, range = input.range } = {}) {
     clientTop: 0, clientHeight: COL_H, clientWidth: COL_W, scrollTop: 0, scrollHeight: input.words.length * LINE + 400,
     scrolls: [],
     getBoundingClientRect: () => ({ top: COL_TOP, bottom: COL_TOP + COL_H }),
-    scrollTo(o) { this.scrolls.push(o.top); this.scrollTop = o.top; },
+    scrollTo(o) { this.scrolls.push(o.top); this.scrollTop = o.top; this.fire('scroll'); },  // as a browser does
   });
   const spans = [], boxes = {};
   input.words.forEach((w, i) => {
+    const span = new Node('span', { cls: ['w'], dataset: { t: w.t } });
+    span.getBoundingClientRect = () => { const top = COL_TOP + i * LINE - col.scrollTop; return { top, bottom: top + 16 }; };
+    spans.push(span);
+    if (orphan && i === input.words.length - 1) {  // a word outside any turn (no data-now)
+      col.append(span);
+      return;
+    }
     let box = boxes[w.label];
     if (!box) {  // a turn: answers are cards with a "Play answer" button (Quasar leaves focus on its helper span)
       box = boxes[w.label] = new Node('div', { cls: ['a-body'], dataset: { now: w.label } });
@@ -83,10 +92,7 @@ function load({ narrow = false, ready = null, range = input.range } = {}) {
       } else col.append(box);
       box.getBoundingClientRect = () => box.querySelector('.w[data-t]').getBoundingClientRect();
     }
-    const span = new Node('span', { cls: ['w'], dataset: { t: w.t } });
-    span.getBoundingClientRect = () => { const top = COL_TOP + i * LINE - col.scrollTop; return { top, bottom: top + 16 }; };
     box.append(span);
-    spans.push(span);
   });
   const nowEl = new Node('span', { cls: ['ft-now'] });
   nowEl.textContent = 'Now: —';
@@ -105,7 +111,8 @@ function load({ narrow = false, ready = null, range = input.range } = {}) {
     } } };
     isReady[id] = ready ? ready.includes(sym) : true;
   }
-  global.window = { FT: ft, matchMedia: () => media };
+  global.window = { FT: ft, matchMedia: () => media,
+                    addEventListener: (t, f) => { (winListeners[t] = winListeners[t] || []).push(f); } };
   global.document = {
     readyState: 'complete', body, documentElement: html,
     addEventListener: (t, f) => { (docListeners[t] = docListeners[t] || []).push(f); },
@@ -140,7 +147,9 @@ function load({ narrow = false, ready = null, range = input.range } = {}) {
     (docListeners.pointerdown || []).forEach((f) => f({ target, offsetX }));
     if (col.contains(target)) col.fire('pointerdown', { target, offsetX });
   };
-  p.scrollCol = (top) => { col.scrollTop = top; col.fire('scroll'); };
+  p.scrollCol = (top) => { col.scrollTop = top; col.fire('scroll'); };  // a scroll with no input event behind it
+  p.advance = (ms) => { clock += ms; };
+  p.resize = () => (winListeners.resize || []).forEach((f) => f({}));
   return p;
 }
 
@@ -208,6 +217,7 @@ p = load();
 p.play();
 p.frame(t(FAR));
 const scrolledTo = p.col.scrolls.slice();
+const followingAfterOwnScroll = p.state().following;  // its own scroll's events don't count as the reader's
 p.col.fire('wheel');
 const afterWheel = { following: p.state().following, pill_hidden: p.pill.hidden, arrow: p.pill.textContent };
 p.scrollCol((FAR + 3) * LINE + 10);  // the reader scrolls on just past the word: it's above the view
@@ -218,7 +228,8 @@ const scrolledAfterWheel = p.col.scrolls.length - scrolledTo.length;
 p.pause();
 const pausedPillHidden = p.pill.hidden;
 p.seek(t(3));
-out.follow = { scrolled_to: scrolledTo, after_wheel: afterWheel, arrow_when_above: arrowAbove,
+out.follow = { scrolled_to: scrolledTo, following_after_own_scroll: followingAfterOwnScroll, after_wheel: afterWheel,
+               arrow_when_above: arrowAbove,
                arrow_after_word_moves: arrowAfterWordMoves,
                scrolled_after_wheel: scrolledAfterWheel, paused_pill_hidden: pausedPillHidden,
                following_after_seek: p.state().following };
@@ -279,6 +290,30 @@ const before = p.relayouts.filter((r) => r.sym === syms[1]).length;
 p.isReady[p.ft.plots[syms[1]]] = true;
 p.audio.fire('timeupdate');
 out.late_chart = { before, x: p.last(syms[1]) && p.last(syms[1])['shapes[0].x0'] };
+
+// 16. a scroll with no input behind it (Tab to a button further down, find in page) is the reader's, unless the page
+// is making one itself: its own follow scroll, a chip click's scrollIntoView up to 2.5 s after a seek, or a resize
+const scrollCase = (fn) => { const q = load(); q.play(); q.frame(t(FAR)); fn(q); return q.state().following; };
+out.scroll_events = {
+  later_with_no_input: scrollCase((q) => { q.advance(5000); q.scrollCol(300); }),
+  during_own_follow_scroll: scrollCase((q) => { q.advance(500); q.scrollCol(300); }),
+  own_scroll_landing_late: scrollCase((q) => { q.advance(2500); q.scrollCol(q.col.scrolls[0]); }),
+  // (a seek to a word already in view, so no follow scroll of ours covers the time)
+  just_after_a_seek: scrollCase((q) => { q.advance(5000); q.seek(t(FAR - 1)); q.advance(800); q.scrollCol(100); }),
+  well_after_a_seek: scrollCase((q) => { q.advance(5000); q.seek(t(FAR - 1)); q.advance(3000); q.scrollCol(100); }),
+  just_after_a_resize: scrollCase((q) => { q.advance(5000); q.resize(); q.advance(200); q.scrollCol(100); }),
+};
+p = load();
+p.play();
+p.frame(t(FAR));
+p.advance(5000);
+p.scrollCol(300);
+out.scroll_events.button_shown = !p.pill.hidden;
+
+// 17. a word outside any turn (no data-now): the sync still starts, and the Now line just leaves the label out
+p = load({ orphan: true });
+p.seek(t(input.words.length - 1));
+out.orphan = { lit: p.lit(), now: p.nowEl.textContent };
 
 process.stdout.write(JSON.stringify(out));
 process.exit(0);

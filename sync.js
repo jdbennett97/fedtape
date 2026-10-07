@@ -121,6 +121,7 @@
   const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
   let audio, spans, ts, ms, labels, col, nowEl, pill, narrow;
   let cur = -1, raf = 0, jumping = false, following = true, scrolling = null, lastT = null, lastDown = null;
+  let quietUntil = 0;  // until then, scrolls of the column are the page's own (a chip click's scrollIntoView, a resize)
   const drawn = {};  // per chart: the word index its cursor shows, and that word's wall ms (null: hidden)
 
   function graph(sym) {  // the Plotly div, once plotly.js (loaded asynchronously) has drawn it
@@ -157,8 +158,8 @@
       nowEl.textContent = 'Now: —';
       return;
     }
-    const utc = FT.air_t0_ms + ms[cur];
-    nowEl.textContent = `Now: ${labels[cur]} · ${etClock(utc + FT.et_offset_ms)} ET ${FT.u_text} · ${utcClock(utc)} UTC`;
+    const utc = FT.air_t0_ms + ms[cur], label = labels[cur] ? `${labels[cur]} · ` : '';
+    nowEl.textContent = `Now: ${label}${etClock(utc + FT.et_offset_ms)} ET ${FT.u_text} · ${utcClock(utc)} UTC`;
   }
 
   function setPill() {  // shown while the reader has stopped following; its arrow points to where the word is
@@ -187,8 +188,15 @@
     }
     target = Math.round(Math.max(0, Math.min(target, col.scrollHeight - col.clientHeight)));
     if (flying && Math.abs(target - scrolling.target) <= 2) return;  // already on its way there
-    scrolling = { target, until: performance.now() + 1500 };
+    scrolling = { target, until: performance.now() + 2000 };  // a smooth scroll lands well within 2 s
     col.scrollTo({ top: target, behavior: 'smooth' });
+  }
+
+  function pageScrolling() {  // a scroll of the column the page itself is making, not the reader
+    const now = performance.now();
+    if (now < quietUntil) return true;
+    // our own scroll: under way, or landing on its target (should a smooth scroll ever outlast its 2 s)
+    return scrolling !== null && (now < scrolling.until || Math.abs(col.scrollTop - scrolling.target) <= 2);
   }
 
   function update() {
@@ -245,7 +253,8 @@
     if (!audio || !spans.length || !nowEl || !pill) return false;
     ts = spans.map((s) => parseFloat(s.dataset.t));
     ms = ts.map((t) => Math.round(t * 1000));  // data-t has 3 decimals, so this is the exact ms
-    labels = spans.map((s) => s.closest('[data-now]').dataset.now);
+    // a word outside any turn gets no label rather than stopping the whole sync (app.py puts every word in one)
+    labels = spans.map((s) => { const box = s.closest('[data-now]'); return box ? box.dataset.now : ''; });
     col = spans[0].closest('.ft-col');
     narrow = window.matchMedia(FT.narrow);
 
@@ -258,6 +267,7 @@
     audio.addEventListener('seeking', () => {
       jumping = true;  // no step counts as playback until 'seeked' (lastT then restarts from the new time)
       following = true;
+      quietUntil = performance.now() + 2500;  // a chip click's scrollIntoView comes from Python up to ~0.8 s later
       setPill();
     });
     audio.addEventListener('seeked', () => {
@@ -269,7 +279,14 @@
     col.addEventListener('touchmove', userScrolled, { passive: true });
     // a press on the column's scrollbar (clientWidth leaves the scrollbar out); not one on its padding or between turns
     col.addEventListener('pointerdown', (e) => { if (e.target === col && e.offsetX >= col.clientWidth) userScrolled(); });
-    col.addEventListener('scroll', () => { if (!pill.hidden) setPill(); }, { passive: true });
+    // Any other scroll of the column is the reader's, however they made it (Tab to a button further down, find in page,
+    // middle-click autoscroll): the inputs above catch the usual ones at once, even while a scroll of ours is under way;
+    // this catches the rest (code review, 2026-10-06).
+    col.addEventListener('scroll', () => {
+      if (!pageScrolling()) userScrolled();
+      if (!pill.hidden) setPill();
+    }, { passive: true });
+    window.addEventListener('resize', () => { quietUntil = performance.now() + 1000; });  // the column may reflow
     document.addEventListener('pointerdown', (e) => { lastDown = e.target; }, true);
     document.addEventListener('keydown', (e) => { if (keyScrolls(e)) userScrolled(); });
     pill.addEventListener('click', () => {

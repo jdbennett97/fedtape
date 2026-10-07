@@ -27,6 +27,17 @@ def test_mutant_ids_and_equivalents():
     assert all((ROOT / t).exists() for t in mutants.TESTS)
 
 
+def test_a_mutant_that_hangs_counts_as_caught(tmp_path, monkeypatch):
+    """Code review 2026-10-06: a timeout used to escape run() and end the whole run with no results."""
+    def hang(*a, **kw):
+        raise mutate.subprocess.TimeoutExpired(a[0], mutate.TIMEOUT_S)
+
+    monkeypatch.setattr(mutate.subprocess, "run", hang)
+    mid, file, old, new, what = mutants.MUTANTS[0]
+    r = mutate.run((mid, file, old, new, what), tmp_path, sorted({m[1] for m in mutants.MUTANTS}))
+    assert r["caught"] is True and r["by"].startswith("timed out")
+
+
 def test_apply_changes_exactly_one_place():
     out, line = mutate.apply("a\nb = 1\nc\n", "b = 1", "b = 2")
     assert (out, line) == ("a\nb = 2\nc\n", 2)
