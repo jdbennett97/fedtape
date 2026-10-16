@@ -1033,4 +1033,6 @@ EQUIVALENT = {
     'N03': 'during a seek the jumping flag already keeps any step from counting as playback',
     'O13': 'the loopback opens after the output is already playing, so it is always ahead of it: the 1 s tail after '
            'the last chirp is a margin, never what captures it',
+    'R07': 'since segments are registered as soon as their files exist (review 2026-10-16), a Ctrl+C that escapes '
+           "the segment ends the recording the same way: record() catches it, the files are returned, 'stop stopped'",
 }

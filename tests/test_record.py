@@ -617,6 +617,10 @@ def test_losses_in_short_segments_and_close_together_are_found():
     f, t = reads(600, seed=3, losses=[(596.5, 10)])  # 3.5 s before the end: still sized right
     (at, step), = record.loss_steps(f, t, RATE)[0]
     assert abs(at - 596.5) <= 1 and abs(step - 10e6) < 2e6
+    for seed in range(3):  # a big loss (a long stall): its median difference is flat for +/-15 s, so it must be
+        f, t = reads(600, seed=seed, losses=[(300.4, 300)])  # located to the read, or phantom steps are left
+        (at, step), = record.loss_steps(f, t, RATE)[0]
+        assert abs(at - 300.4) < 0.1 and abs(step - 300e6) < 2e6, (seed, at, step)
 
 
 def test_the_envelope_keeps_each_stretch_s_own_offset():
