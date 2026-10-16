@@ -449,6 +449,12 @@ def _ms(ns):
     return round(ns / 1e6, 3)
 
 
+def utc_iso(ns):
+    """int ns since the epoch -> 'YYYY-MM-DDTHH:MM:SS.mmmZ', cut (not rounded) to the ms."""
+    s, sub = divmod(int(ns), 10**9)
+    return datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{sub // 10**6:03d}Z"
+
+
 def check(rows, recording=None):
     """Gate R's clock items (Decision 2) over before / during / after rows: every ok sample within 50 ms of the
     weighted line through them (fit_ok, which also needs at least one ok sample before and one after), and the raw

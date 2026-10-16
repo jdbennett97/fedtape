@@ -82,3 +82,379 @@ def test_check_reports_both(tmp_path):
     write_log(tmp_path / "x.clock.csv", [(i * 10**9, (i + 1) * RATE) for i in range(5)])
     r = record.check(tmp_path / "x.wav", video_seconds=5)
     assert r["drift_ok"] and r["duration_ok"], r
+
+
+# ---- Gate R (2026-10-16): the QPC fit, lost audio, stalls, segments and the recorder loop, all without hardware ----
+
+T0 = 5 * 10**12  # QPC ns at the first packet (about 83 min of uptime)
+
+
+def reads(seconds, ppm=0.0, late_ms=10.0, seed=0, losses=(), stalls=()):
+    """Read-return times of record.py's 1024-frame reads: frame n is ready when its 10 ms WASAPI packet lands (an
+    audio clock `ppm` fast against QPC), and a read returns up to `late_ms` after that (uniform). In a stall
+    (start s, length s) the reads due then queue up and return together at its end; a loss (at s, ms) delays every
+    later read for good: those frames never arrive."""
+    rng = np.random.default_rng(seed)
+    f = np.arange(1, int(seconds * RATE / 1024) + 1, dtype=np.int64) * 1024
+    t = np.ceil(f / 480) * 1e7 / (1 + ppm * 1e-6) + rng.uniform(0, late_ms * 1e6, len(f))
+    for s, n in stalls:
+        due = (t >= s * 1e9) & (t < (s + n) * 1e9)
+        t[due] = (s + n) * 1e9 + np.arange(due.sum()) * 1e4
+    for s, ms in losses:
+        t[t >= s * 1e9] += ms * 1e6
+    return f, T0 + np.round(np.maximum.accumulate(t)).astype(np.int64)
+
+
+def test_the_envelope_runs_along_the_earliest_reads():
+    f, t = reads(600, ppm=5, stalls=[(100, 0.3), (400, 0.25)])
+    env = record.envelope(f, t, RATE)
+    assert abs(float(env.at(0)) - T0) < 1e6  # frame 0 within 1 ms of when the audio clock started
+    assert abs(env.ppm(RATE) - 5) < 0.5
+    b, a = np.polyfit(f - f[0], t - t[0], 1)  # plain least squares sits late by the packet + read delay
+    assert t[0] + a - b * f[0] - T0 > 7e6
+    f, t = reads(5)  # under two 10 s windows: the nominal rate through the earliest read
+    assert abs(float(record.envelope(f, t, RATE).at(0)) - T0) < 1e6
+
+
+def test_a_lost_packet_is_a_permanent_step():
+    f, t = reads(4200, losses=[(1800, 10)])  # 70 minutes, one 10 ms packet lost at 30 min
+    (at, step), = record.loss_steps(f, t, RATE)[0]
+    assert abs(at - 1800) <= 3 and abs(step - 10e6) < 1e6  # located to a few seconds, sized to under 1 ms
+    f, t = reads(4200, seed=1, losses=[(1000, 7.5), (2000, 10), (3000, -6)])  # partial-packet losses, a gain
+    assert [round(a / 100) for a, _ in record.loss_steps(f, t, RATE)[0]] == [10, 20, 30]
+    f, t = reads(600, losses=[(5, 10)])  # 5 s in: past the 3 s edge
+    assert len(record.loss_steps(f, t, RATE)[0]) == 1
+
+
+def test_the_step_floor_is_5_ms():
+    f, t = reads(1200, losses=[(600, 4)])
+    assert record.loss_steps(f, t, RATE)[0] == []  # under the floor (4.1 ms losses were seen in the research)
+    f, t = reads(1200, losses=[(600, 5.5)])
+    assert len(record.loss_steps(f, t, RATE)[0]) == 1
+
+
+def test_late_reads_that_catch_up_are_not_lost_audio():
+    rng = np.random.default_rng(7)
+    # under the 171 ms buffer nothing is lost: stalls up to 0.16 s, 40 short ones, reads up to 14 ms late, 70 minutes
+    stalls = [(s, 0.05) for s in rng.uniform(10, 4190, 40)] + [(600, 0.16), (1200, 0.15), (2400, 0.12)]
+    f, t = reads(4200, late_ms=14, stalls=stalls)
+    assert record.loss_steps(f, t, RATE)[0] == []
+    drift = (f - f[0]) / RATE - (t - t[0]) / 1e9
+    assert np.abs(drift).max() < record.MAX_DRIFT_S
+
+
+def noise(seconds, seed=0, level=3000):
+    return np.random.default_rng(seed).integers(-level, level, int(seconds * RATE))
+
+
+def dither(seconds, seed=1):  # what the keepalive's zeros look like after PortAudio's dither
+    return np.random.default_rng(seed).choice([-1, 0, 0, 1], int(seconds * RATE))
+
+
+def test_silent_runs_are_digital_silence_of_at_least_0_2_s(tmp_path):
+    parts = [noise(1), dither(0.25), noise(1), dither(0.15), noise(1), np.zeros(int(0.3 * RATE)), noise(1),
+             np.random.default_rng(2).choice([-2, 2], int(0.3 * RATE)), noise(1)]
+    write_wav(tmp_path / "s.wav", np.concatenate(parts))
+    runs = record.silent_runs(tmp_path / "s.wav")
+    assert [(round(a, 2), round(n, 2)) for a, n in runs] == [(1.0, 0.25), (3.4, 0.3)]  # not 0.15 s, not +/-2
+    assert record.silent_runs(tmp_path / "s.wav", block_frames=4801) == runs  # runs across block boundaries
+    assert record.silent_runs(tmp_path / "s.wav", block_frames=60000) == runs  # the 0.25 s run ends on a block end
+
+
+def test_a_silent_run_counts_in_one_channel_only_if_both_are_silent(tmp_path):
+    left, right = np.concatenate([noise(1), dither(0.5), noise(1)]), noise(2.5, seed=3)
+    with wave.open(str(tmp_path / "c.wav"), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(np.stack([left, right], 1).astype(np.int16).tobytes())
+    assert record.silent_runs(tmp_path / "c.wav") == []
+
+
+def steady_log(path, seconds, t0=T0, f0=0):
+    f, t = reads(seconds)
+    write_log(path, [(10**18 + int(q), int(n) + f0, int(q) - T0 + t0) for n, q in zip(f, t)])
+    return f, t - T0 + t0
+
+
+def test_check_reports_stalls_inside_speech_only(tmp_path):
+    # lead-in, a stall, and a tail that starts mid-window (so it touches the last loud 100 ms window, as on Sep 16)
+    samples = np.concatenate([dither(3), noise(2), dither(0.4), noise(2.05), dither(3)])
+    write_wav(tmp_path / "x.wav", samples)
+    steady_log(tmp_path / "x.clock.csv", len(samples) / RATE)
+    r = record.check(tmp_path / "x.wav")
+    assert r["stalls_ok"] is False and r["stalls"] == [{"segment": "x.wav", "at_s": 5.0, "length_s": 0.4}]
+    assert r["lost_audio_ok"] is True and r["segments"] == 1 and r["audio_vs_clock_ppm"] is None
+
+
+def test_check_reports_lost_audio(tmp_path):
+    write_wav(tmp_path / "x.wav", noise(130))
+    f, t = reads(130, losses=[(60, 20)])
+    write_log(tmp_path / "x.clock.csv", [(10**18 + int(q), int(n), int(q)) for n, q in zip(f, t)])
+    r = record.check(tmp_path / "x.wav")
+    assert r["lost_audio_ok"] is False and r["drift_ok"] is True  # 20 ms lost: far inside Gate 1's 0.25 s
+    assert len(r["loss_steps"]) == 1 and abs(r["loss_steps"][0]["step_ms"] - 20) < 1.5
+    assert abs(r["audio_vs_clock_ppm"]) < 200  # reported for a recording over a minute
+
+
+def test_check_covers_every_segment(tmp_path):
+    write_wav(tmp_path / "a.wav", noise(20))
+    steady_log(tmp_path / "a.clock.csv", 20)
+    write_wav(tmp_path / "a.seg2.wav", np.concatenate([noise(5), dither(0.5), noise(5)]))
+    steady_log(tmp_path / "a.seg2.clock.csv", 10.5, t0=T0 + 21_500_000_000)  # starts 1.5 s after a ends
+    for name in ("a.seg10.wav", "b.seg2.wav", "a.seg2x.wav"):  # not this recording's next segment
+        (tmp_path / name).touch()
+    assert [p.name for p in record.segments_of(tmp_path / "a.wav")] == ["a.wav", "a.seg2.wav", "a.seg10.wav"]
+    (tmp_path / "a.seg10.wav").unlink()
+    r = record.check(tmp_path / "a.wav", video_seconds=20)  # the first segment alone matches: still not ok
+    assert r["segments"] == 2 and r["stalls"] == [{"segment": "a.seg2.wav", "at_s": 5.0, "length_s": 0.5}]
+    assert 1.4 < r["segment_gaps_s"][0] < 1.6 and r["duration_ok"] is False
+
+
+def test_check_adds_gate_r_clock_checks_and_frame_0_in_utc(tmp_path):
+    import clock
+
+    write_wav(tmp_path / "x.wav", noise(20))
+    f, t = steady_log(tmp_path / "x.clock.csv", 20)
+    utc0 = 1_792_000_000 * 10**9  # UTC = QPC + (utc0 - T0): QPC and UTC tick together here
+
+    def rows(phase, qs):
+        return [dict.fromkeys(clock.COLUMNS, "") | {"phase": phase, "server_ip": "a", "qpc_mid_ns": q,
+                "utc_mid_ns": q - T0 + utc0, "delay_ns": 60 * 10**6, "offset_nist_minus_laptop_ns": 10**7}
+                for q in qs]
+
+    for phase, qs in (("before", [T0 - 60 * 10**9, T0 - 44 * 10**9]), ("after", [T0 + 30 * 10**9])):
+        fh, w = clock._open_rows(tmp_path / f"x.ntp_{phase}.csv")
+        with fh:
+            for row in rows(phase, qs):
+                w.writerow(row)
+    r = record.check(tmp_path / "x.wav")
+    assert r["clock"]["fit_ok"] and r["clock"]["brackets_ok"] and r["clock"]["during_ok"]
+    assert abs(r["frame0_utc_ns"] - utc0) < 10**6 and r["frame0_utc"] in ("2026-10-14T17:46:39.999Z", "2026-10-14T17:46:40.000Z")
+
+
+# A stand-in for the pyaudiowpatch module: the speakers and their loopback twin, scripted reads, plus headphones
+# that become the default output after the first PyAudio (plugged in mid-recording: the reopen must ignore them).
+SPEAKER = {"index": 8, "name": "Speakers (Realtek(R) Audio)", "maxOutputChannels": 2, "maxInputChannels": 0,
+           "defaultSampleRate": 48000.0, "isLoopbackDevice": False}
+LOOPBACK = {"index": 10, "name": "Speakers (Realtek(R) Audio) [Loopback]", "maxOutputChannels": 0,
+            "maxInputChannels": 2, "defaultSampleRate": 48000.0, "isLoopbackDevice": True}
+HEADPHONES = {"index": 7, "name": "Headphones (Realtek(R) Audio)", "maxOutputChannels": 2, "maxInputChannels": 0,
+              "defaultSampleRate": 48000.0, "isLoopbackDevice": False}
+
+
+class FakePA:
+    paInt16, paWASAPI, paContinue = 8, 13, 0
+
+    def __init__(self, segments, missing=0, open_error=None):
+        """segments: per loopback opened, (reads, what ends them: an exception instance, or None to read forever).
+        missing: how many PyAudio instances, after the first, can't find the speaker (a device that's gone)."""
+        self.segments, self.missing, self.open_error = list(segments), missing, open_error
+        self.alive = self.max_alive = self.instances = 0
+        self.opens, self.streams, self.log = [], [], []
+
+    def PyAudio(self):
+        return FakePyAudio(self)
+
+
+class FakePyAudio:
+    def __init__(self, pa):
+        self.pa = pa
+        pa.instances += 1
+        pa.alive += 1
+        pa.max_alive = max(pa.max_alive, pa.alive)
+        self.gone = pa.instances > 1 and pa.missing > 0
+        if self.gone:
+            pa.missing -= 1
+
+    def get_default_wasapi_device(self, d_out=False):
+        return dict(SPEAKER if self.pa.instances == 1 else HEADPHONES)
+
+    def get_device_info_generator_by_host_api(self, *, host_api_type=None):
+        assert host_api_type == FakePA.paWASAPI
+        yield from ([dict(HEADPHONES)] if self.gone else [dict(HEADPHONES), dict(SPEAKER), dict(LOOPBACK)])
+
+    def get_wasapi_loopback_analogue_by_dict(self, info):
+        assert info["name"] == SPEAKER["name"]
+        return dict(LOOPBACK)
+
+    def open(self, **kw):
+        self.pa.opens.append(kw)
+        if kw.get("input") and self.pa.open_error:
+            raise self.pa.open_error
+        s = FakeStream(self.pa, kw)
+        self.pa.streams.append(s)
+        return s
+
+    def terminate(self):
+        self.pa.alive -= 1
+        self.pa.log.append("terminate")
+
+
+class FakeStream:
+    def __init__(self, pa, kw):
+        self.pa, self.kw, self.n, self.failed = pa, kw, 0, False
+        self.plan = pa.segments.pop(0) if kw.get("input") else None
+
+    def read(self, frames, exception_on_overflow=True):
+        reads, end = self.plan
+        if self.n >= reads and end is not None:
+            self.failed = not isinstance(end, KeyboardInterrupt)  # PyAudio closes the stream after an error
+            raise end
+        self.n += 1
+        return np.full(frames * 2, 1000 + self.n, np.int16).tobytes()
+
+    def stop_stream(self):
+        self.pa.log.append("stop")
+        if self.failed:
+            raise OSError("Stream not open")
+
+    def close(self):
+        self.pa.log.append("close")
+
+
+class FakeLogger:
+    made = []
+
+    def __init__(self, path, folder):
+        self.path, self.folder, self.stopped = path, folder, False
+        path.write_text("header\n")
+        FakeLogger.made.append(self)
+
+    def start(self):
+        return self
+
+    def stop(self):
+        self.stopped = True
+
+
+@pytest.fixture
+def fake_logger(monkeypatch):
+    import clock
+
+    FakeLogger.made = []
+    monkeypatch.setattr(clock, "NtpLogger", FakeLogger)
+    monkeypatch.setattr(record, "REOPEN_WAIT_S", 0)
+    return FakeLogger
+
+
+def events(path):
+    return [line.split(",", 3)[2:] for line in path.with_suffix(".events.csv").read_text().splitlines()[1:]]
+
+
+def frames_of(path):
+    with wave.open(str(path)) as w:
+        return w.getnframes(), w.getnchannels(), w.getframerate()
+
+
+def test_record_opens_a_4096_frame_loopback_and_stops_on_ctrl_c(tmp_path, fake_logger, monkeypatch):
+    pa = FakePA([(7, KeyboardInterrupt())])
+    precise = record.clock.precise_time_ns
+    monkeypatch.setattr(record.clock, "precise_time_ns", lambda: precise() + 10**15)  # the wall column's source
+    segs = record.record(tmp_path / "r.wav", pa=pa, boost=False)
+    assert segs == [(tmp_path / "r.wav", tmp_path / "r.clock.csv", LOOPBACK["name"])]
+    keep, loop = pa.opens
+    assert keep["output"] and keep["output_device_index"] == 8 and keep["frames_per_buffer"] == 1024
+    assert loop["input"] and loop["input_device_index"] == 10 and loop["frames_per_buffer"] == 4096
+    assert frames_of(tmp_path / "r.wav") == (7 * 1024, 2, 48000)
+    log = record._clock_log(tmp_path / "r.clock.csv")
+    assert list(log[:, 1]) == [1024 * k for k in range(1, 8)] and np.all(np.diff(log[:, 2]) >= 0)
+    assert abs(log[0, 0] - precise() - 10**15) < 60 * 10**9  # GetSystemTimePreciseAsFileTime, not time.time_ns
+    assert pa.log == ["stop", "close", "stop", "close", "terminate"] and pa.alive == 0
+    assert [e[0] for e in events(tmp_path / "r.wav")] == ["start", "segment", "stop"]
+    assert events(tmp_path / "r.wav")[-1] == ["stop", "stopped"]
+    assert fake_logger.made[0].path == tmp_path / "r.ntp_during.csv" and fake_logger.made[0].stopped
+
+
+def test_a_device_error_continues_into_a_new_segment(tmp_path, fake_logger):
+    pa = FakePA([(5, OSError("[Errno -9999] Unanticipated host error")), (3, KeyboardInterrupt())], missing=2)
+    segs = record.record(tmp_path / "r.wav", pa=pa, boost=False)
+    assert [s[0].name for s in segs] == ["r.wav", "r.seg2.wav"]
+    assert frames_of(tmp_path / "r.wav")[0] == 5 * 1024 and frames_of(tmp_path / "r.seg2.wav")[0] == 3 * 1024
+    assert (tmp_path / "r.seg2.clock.csv").exists()
+    assert pa.max_alive == 1  # every PyAudio terminated before the next: a fresh one re-scans the devices
+    assert pa.instances == 4 and pa.alive == 0  # the first, two that couldn't find the speaker, then the reopen
+    kinds = [e[0] for e in events(tmp_path / "r.wav")]
+    # the failed stream's 'Stream not open' is logged, not raised; headphones that became the default are ignored
+    assert kinds == ["start", "segment", "device_error", "close_error", "reopen_failed", "reopen_failed", "segment",
+                     "stop"]
+    assert [kw.get("input_device_index", kw.get("output_device_index")) for kw in pa.opens] == [8, 10, 8, 10]
+    assert "Unanticipated host error" in dict(events(tmp_path / "r.wav"))["device_error"]
+
+
+def test_a_failed_first_open_raises_its_own_error_and_leaves_nothing(tmp_path, fake_logger):
+    pa = FakePA([], open_error=OSError("[Errno -9996] Invalid device"))
+    with pytest.raises(OSError, match="Invalid device"):  # at once, not retried (seconds: a bound if it were)
+        record.record(tmp_path / "r.wav", seconds=1, pa=pa, boost=False)
+    assert list(tmp_path.iterdir()) == [] and pa.alive == 0  # so the same command can simply be run again
+
+
+def test_stop_errors_never_hide_the_real_error(tmp_path, fake_logger):
+    """Code review of the research (A19): 'Stream not open' from stop_stream() used to replace the real error and
+    skip terminate()."""
+    pa = FakePA([(4, RuntimeError("the real problem"))])
+    with pytest.raises(RuntimeError, match="the real problem"):
+        record.record(tmp_path / "r.wav", pa=pa, boost=False)
+    assert pa.alive == 0 and "terminate" in pa.log
+    assert frames_of(tmp_path / "r.wav")[0] == 4 * 1024  # the WAV was closed properly: its header is right
+    assert fake_logger.made[0].stopped
+
+
+def test_record_refuses_any_existing_file_before_starting(tmp_path, fake_logger):
+    for name in ("r.events.csv", "r.ntp_during.csv", "r.seg2.wav"):
+        (tmp_path / name).touch()
+        with pytest.raises(FileExistsError, match=name):
+            record.record(tmp_path / "r.wav", pa=FakePA([]), boost=False)
+        (tmp_path / name).unlink()
+    assert fake_logger.made == []
+
+
+def test_record_stops_when_time_is_up(tmp_path, fake_logger):
+    segs = record.record(tmp_path / "r.wav", seconds=0.2, pa=FakePA([(10**9, None)]), boost=False)
+    assert len(segs) == 1 and frames_of(tmp_path / "r.wav")[0] > 0
+    assert events(tmp_path / "r.wav")[-1] == ["stop", "done"]
+
+
+def test_record_logs_the_priority_it_got(tmp_path, fake_logger, monkeypatch):
+    monkeypatch.setattr(record, "raise_priority", lambda: {"above_normal_priority": True})
+    record.record(tmp_path / "r.wav", pa=FakePA([(2, KeyboardInterrupt())]))
+    assert dict(events(tmp_path / "r.wav"))["priority"] == '"{""above_normal_priority"": true}"'
+
+
+@pytest.mark.skipif(record.sys.platform != "win32", reason="Windows process settings")
+def test_raise_priority_takes_effect():
+    import subprocess
+    import sys
+
+    code = ("import ctypes, record; r = record.raise_priority(); k = ctypes.windll.kernel32; "
+            "k.GetCurrentProcess.restype = ctypes.c_void_p; k.GetPriorityClass.argtypes = [ctypes.c_void_p]; "
+            "s = (ctypes.c_ulong * 3)(1, 0, 0); "  # PROCESS_POWER_THROTTLING_STATE, read back
+            "k.GetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]; "
+            "ok = k.GetProcessInformation(k.GetCurrentProcess(), 4, s, 12); "
+            "print(r, hex(k.GetPriorityClass(k.GetCurrentProcess())), bool(ok), list(s))")
+    import os
+    from pathlib import Path
+
+    here = str(Path(record.__file__).parent)  # the record.py under test (tools/mutate.py's copy, in a mutant run)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=here,  # -c: cwd first
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join([here, str(record.config.ROOT)])}).stdout
+    # control execution speed and timer resolution, with neither throttled
+    assert out.strip() == "{'above_normal_priority': True, 'power_throttling_off': True} 0x8000 True [1, 5, 0]"
+
+
+def test_log_capture_logs_every_segment_and_side_file_once(tmp_path, monkeypatch, fake_logger):
+    import clock
+    import fetch
+
+    monkeypatch.setattr(fetch, "RAW", tmp_path)
+    out = fetch.raw_dir("2026-10-28") / "audio.wav"
+    pa = FakePA([(3, OSError("unplugged")), (2, KeyboardInterrupt())])
+    segs = record.record(out, pa=pa, boost=False)
+    clock.server_file(out.parent).write_text("{}")
+    record.log_capture("2026-10-28", out, segs)
+    import json
+
+    manifest = json.loads((out.parent / "MANIFEST.json").read_text())
+    assert set(manifest) == {"audio.wav", "audio.clock.csv", "audio.seg2.wav", "audio.seg2.clock.csv",
+                             "audio.events.csv", "audio.ntp_during.csv", clock.server_file(out.parent).name}
+    assert manifest["audio.seg2.wav"]["seconds"] == round(2 * 1024 / 48000, 3) and manifest["audio.clock.csv"]["rows"] == 3
