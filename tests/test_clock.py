@@ -689,11 +689,11 @@ def test_report_reads_every_file_next_to_the_recording(tmp_path):
 
 def test_the_cli_needs_a_place_and_takes_live_samples_on_the_day_only(tmp_path, monkeypatch, capsys):
     """Review 2026-10-16 (clock-spec-10): a bare run wrote into Sep 16's raw folder and MANIFEST."""
+    monkeypatch.setattr(fetch, "RAW", tmp_path)  # first: even a mutant that skips the checks writes only here
     for argv in (["before"], ["before", "--date", "2026-10-28", "--out", "x.wav"],
                  ["before", "--date", "2026-10-28"]):  # no place; both; not today (today is 2026-10-16 here)
         with pytest.raises(SystemExit):
             clock.main(argv)
-    monkeypatch.setattr(fetch, "RAW", tmp_path)
     clock.main(["report", "--date", "2026-10-28"])  # a report reads, any day
     assert '"fit_ok": false' in capsys.readouterr().out
 
