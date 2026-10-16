@@ -21,7 +21,9 @@ background thread here) and after. Hardening (Decision 6):
 - above-normal priority and no power throttling for this process;
 - a device error continues into a new segment file, <stem>.seg2.wav with its own clock log, on the same device
   (reopened by name), instead of ending the recording;
-- stop/close errors never hide the real error, and PortAudio is always terminated.
+- stop/close errors never hide the real error, and PortAudio is always terminated;
+- a read watchdog (the user's decision, 2026-10-16): PortAudio's read has no timeout, so after 2 s without a read
+  another thread stops the stream, and the hung read becomes a device error and a new segment.
 --check finds lost audio (a permanent step in frames vs QPC) and player stalls (runs of digital silence, which
 only the keepalive writes, between the first and the last speech).
 
@@ -35,6 +37,7 @@ import ctypes
 import json
 import re
 import sys
+import threading
 import time
 import wave
 from dataclasses import dataclass
@@ -62,20 +65,29 @@ STEP_SIDE_S = 30  # the step test compares the median residual over 30 s before 
 STEP_EDGE_S = 3  # ... from 3 s into each segment to 3 s before its end
 ENVELOPE_WINDOW_S = 10  # the lower-envelope fit takes each 10 s window's earliest read
 REOPEN_WAIT_S = 1.0
+# The user's decision (2026-10-16, beyond Decision 6's minimal set): PortAudio's blocking read has no timeout, so if
+# the keepalive dies or the endpoint stops delivering, the loop would hang silently for the rest of the press
+# conference (and Ctrl+C couldn't break it). A watchdog thread stops the stream after this long without a read, which
+# makes the read fail: a device error, so the recording continues in a new segment.
+WATCHDOG_S = 2.0
+WATCHDOG_POLL_S = 0.25
 
 
 class EventLog:
-    """<stem>.events.csv: one row per event (qpc_ns, wall_ns, event, detail), flushed at once; write-once."""
+    """<stem>.events.csv: one row per event (qpc_ns, wall_ns, event, detail), flushed at once; write-once. The read
+    watchdog writes from its own thread, hence the lock."""
 
     def __init__(self, path):
         self.path = Path(path)
         self._f = open(self.path, "x", newline="", encoding="utf-8")
         self._w = csv.writer(self._f)
         self._w.writerow(["qpc_ns", "wall_ns", "event", "detail"])
+        self._lock = threading.Lock()
 
     def add(self, event, detail=""):
-        self._w.writerow([time.perf_counter_ns(), clock.precise_time_ns(), event, detail])
-        self._f.flush()
+        with self._lock:
+            self._w.writerow([time.perf_counter_ns(), clock.precise_time_ns(), event, detail])
+            self._f.flush()
 
     def close(self):
         self._f.close()
@@ -132,6 +144,43 @@ def _close(streams, p, events=None):
             events.add("close_error", f"terminate: {e!r}")
 
 
+class Watchdog:
+    """Stops `stream` from its own thread once no read has returned for WATCHDOG_S (the user's decision, 2026-10-16).
+    PortAudio's read then returns or raises (it frees a blocked read within ~15 ms, research 2026-10-06), and the
+    loop treats it as a device error. It fires once; the next segment gets a new one."""
+
+    def __init__(self, stream, events):
+        self.stream, self.events, self.limit_ns = stream, events, round(WATCHDOG_S * 1e9)
+        self.last, self.fired, self._done = time.perf_counter_ns(), threading.Event(), threading.Event()
+        self._thread = threading.Thread(target=self._run, name="read-watchdog", daemon=True)
+
+    def start(self):
+        self.last = time.perf_counter_ns()
+        self._thread.start()
+        return self
+
+    def fed(self, qpc_ns):
+        self.last = qpc_ns
+
+    def _run(self):
+        while not self._done.wait(WATCHDOG_POLL_S):
+            gap = time.perf_counter_ns() - self.last
+            if gap > self.limit_ns:
+                self.fired.set()
+                self.events.add("watchdog", f"no read for {gap / 1e9:.2f} s: stopping the stream")
+                print(f"no audio for {gap / 1e9:.1f} s: restarting the capture", file=sys.stderr, flush=True)
+                try:
+                    self.stream.stop_stream()
+                except Exception as e:  # noqa: BLE001 - the read loop still sees `fired`
+                    self.events.add("close_error", f"watchdog stop_stream: {e!r}")
+                return
+
+    def stop(self):
+        self._done.set()
+        if self._thread.is_alive():
+            self._thread.join(WATCHDOG_POLL_S + 1)
+
+
 def _segment(pa, wav_path, speaker_name, stop_at, events):
     """One unbroken stretch of audio: open the devices, record until `stop_at`, Ctrl+C or a device error. Returns
     ((wav, log, device), speaker name, how it ended: 'done', 'stopped' or 'device error')."""
@@ -157,21 +206,30 @@ def _segment(pa, wav_path, speaker_name, stop_at, events):
             wav.setframerate(rate)
             # time_ns: Windows' precise wall clock, for reference; mono_ns: QPC, which anchors the audio
             log.write("time_ns,cumulative_frames,mono_ns\n")
+            dog = Watchdog(mic, events)
             try:
+                dog.start()
                 while stop_at is None or time.perf_counter() < stop_at:
                     try:
                         data = mic.read(CHUNK_FRAMES, exception_on_overflow=False)
                     except OSError as e:  # unplugged, reconfigured, exclusive-mode takeover, driver restart
                         ended = "device error"
-                        events.add("device_error", repr(e))
+                        events.add("device_error", repr(e) + (" (after the watchdog)" if dog.fired.is_set() else ""))
                         print(f"device error: {e!r}; continuing in a new segment", file=sys.stderr, flush=True)
                         break
                     mono, t = time.perf_counter_ns(), clock.precise_time_ns()
+                    if dog.fired.is_set():  # back only because the watchdog stopped the stream: not trustworthy audio
+                        ended = "device error"
+                        events.add("device_error", "the watchdog stopped a hung read")
+                        break
+                    dog.fed(mono)
                     wav.writeframes(data)
                     frames += len(data) // (2 * channels)
                     log.write(f"{t},{frames},{mono}\n")
             except KeyboardInterrupt:
                 ended = "stopped"
+            finally:
+                dog.stop()
         return (wav_path, log_path, loop["name"]), speaker["name"], ended
     finally:
         _close(streams, p, events)
@@ -207,7 +265,7 @@ def record(out, seconds=None, pa=None, boost=True):
             try:
                 seg, speaker, ended = _segment(pa, segment_path(out, len(segments) + 1), speaker, stop_at, events)
             except (OSError, LookupError) as e:
-                if not segments:
+                if not segments or isinstance(e, (KeyError, IndexError)):  # those LookupErrors are bugs, not devices
                     raise
                 events.add("reopen_failed", repr(e))
                 print(f"reopen failed ({e!r}); retrying in {REOPEN_WAIT_S:g} s", file=sys.stderr, flush=True)

@@ -1,4 +1,6 @@
 """Gate 1b checks on synthetic recordings (no audio hardware needed)."""
+import threading
+import time
 import wave
 
 import numpy as np
@@ -246,10 +248,11 @@ HEADPHONES = {"index": 7, "name": "Headphones (Realtek(R) Audio)", "maxOutputCha
 class FakePA:
     paInt16, paWASAPI, paContinue = 8, 13, 0
 
-    def __init__(self, segments, missing=0, open_error=None):
-        """segments: per loopback opened, (reads, what ends them: an exception instance, or None to read forever).
-        missing: how many PyAudio instances, after the first, can't find the speaker (a device that's gone)."""
-        self.segments, self.missing, self.open_error = list(segments), missing, open_error
+    def __init__(self, segments, missing=0, open_error=None, read_s=0.0):
+        """segments: per loopback opened, (reads, what ends them: an exception instance, a Hang, or None to read
+        forever). missing: how many PyAudio instances, after the first, can't find the speaker (a device that's
+        gone). read_s: how long each read takes."""
+        self.segments, self.missing, self.open_error, self.read_s = list(segments), missing, open_error, read_s
         self.alive = self.max_alive = self.instances = 0
         self.opens, self.streams, self.log = [], [], []
 
@@ -291,21 +294,42 @@ class FakePyAudio:
         self.pa.log.append("terminate")
 
 
+class Hang:
+    """A read that blocks (no data: say the keepalive died) until another thread calls stop_stream(); then it raises,
+    or returns once and raises after that (reading a stopped stream). It gives up after 5 s, so a watchdog that never
+    fires fails the test instead of hanging it."""
+
+    def __init__(self, raises=True):
+        self.raises = raises
+
+
 class FakeStream:
     def __init__(self, pa, kw):
         self.pa, self.kw, self.n, self.failed = pa, kw, 0, False
+        if kw.get("input") and not pa.segments:  # an assertion, so the recorder can't take it for a missing device
+            raise AssertionError("the recorder opened a segment the test didn't plan")
         self.plan = pa.segments.pop(0) if kw.get("input") else None
+        self.unblocked, self.returned = threading.Event(), False
 
     def read(self, frames, exception_on_overflow=True):
         reads, end = self.plan
-        if self.n >= reads and end is not None:
+        if self.n >= reads and isinstance(end, Hang):
+            if not self.unblocked.wait(5):
+                raise AssertionError("the watchdog never stopped the hung read")
+            if end.raises or self.returned:
+                self.failed = True
+                raise OSError("[Errno -9983] Stream is stopped")
+            self.returned = True
+        elif self.n >= reads and end is not None:
             self.failed = not isinstance(end, KeyboardInterrupt)  # PyAudio closes the stream after an error
             raise end
+        time.sleep(self.pa.read_s)
         self.n += 1
         return np.full(frames * 2, 1000 + self.n, np.int16).tobytes()
 
     def stop_stream(self):
         self.pa.log.append("stop")
+        self.unblocked.set()
         if self.failed:
             raise OSError("Stream not open")
 
@@ -400,6 +424,24 @@ def test_stop_errors_never_hide_the_real_error(tmp_path, fake_logger):
     assert fake_logger.made[0].stopped
 
 
+def test_a_bug_while_reopening_is_raised_not_retried(tmp_path, fake_logger, monkeypatch):
+    """KeyError and IndexError are LookupErrors too: retrying them as a missing device would loop forever."""
+    pa = FakePA([(3, OSError("unplugged"))])
+    real = record._devices
+    calls = []
+
+    def devices(p, pa_, name=None):
+        calls.append(name)
+        if name is not None:
+            raise KeyError("maxInputChannels")
+        return real(p, pa_, name)
+
+    monkeypatch.setattr(record, "_devices", devices)
+    with pytest.raises(KeyError):  # at once (seconds: a bound, so retrying it would end the test, not hang it)
+        record.record(tmp_path / "r.wav", seconds=2, pa=pa, boost=False)
+    assert calls == [None, SPEAKER["name"]]  # one reopen attempt, then the bug surfaces
+
+
 def test_record_refuses_any_existing_file_before_starting(tmp_path, fake_logger):
     for name in ("r.events.csv", "r.ntp_during.csv", "r.seg2.wav"):
         (tmp_path / name).touch()
@@ -413,6 +455,39 @@ def test_record_stops_when_time_is_up(tmp_path, fake_logger):
     segs = record.record(tmp_path / "r.wav", seconds=0.2, pa=FakePA([(10**9, None)]), boost=False)
     assert len(segs) == 1 and frames_of(tmp_path / "r.wav")[0] > 0
     assert events(tmp_path / "r.wav")[-1] == ["stop", "done"]
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_a_hung_read_is_stopped_by_the_watchdog_and_the_recording_goes_on(tmp_path, fake_logger, monkeypatch, raises):
+    """The user's decision (2026-10-16): no read for 2 s -> stop the stream from another thread -> a device error ->
+    a new segment. Whether PortAudio's freed read raises or returns, the hung read's data is never written."""
+    assert record.WATCHDOG_S == 2.0
+    monkeypatch.setattr(record, "WATCHDOG_S", 0.3)
+    monkeypatch.setattr(record, "WATCHDOG_POLL_S", 0.05)
+    pa = FakePA([(6, Hang(raises)), (4, KeyboardInterrupt())])
+    t0 = time.monotonic()
+    segs = record.record(tmp_path / "r.wav", pa=pa, boost=False)
+    assert time.monotonic() - t0 < 3  # the 0.3 s watchdog, not the fake's 5 s give-up
+    assert [s[0].name for s in segs] == ["r.wav", "r.seg2.wav"]
+    assert frames_of(tmp_path / "r.wav")[0] == 6 * 1024 and frames_of(tmp_path / "r.seg2.wav")[0] == 4 * 1024
+    ev = events(tmp_path / "r.wav")
+    kinds = [e[0] for e in ev]
+    assert kinds[:3] == ["start", "segment", "watchdog"] and kinds[-2:] == ["segment", "stop"]
+    assert ev[2][1].startswith("no read for 0.3") or ev[2][1].startswith("no read for 0.4")
+    detail = dict(ev[3:5])["device_error"]
+    assert detail == ("OSError('[Errno -9983] Stream is stopped') (after the watchdog)" if raises
+                      else "the watchdog stopped a hung read")
+    assert pa.max_alive == 1 and pa.alive == 0
+
+
+def test_the_watchdog_leaves_steady_reads_alone(tmp_path, fake_logger, monkeypatch):
+    monkeypatch.setattr(record, "WATCHDOG_S", 0.2)
+    monkeypatch.setattr(record, "WATCHDOG_POLL_S", 0.02)
+    pa = FakePA([(40, KeyboardInterrupt())], read_s=0.02)  # 0.8 s of reads, each well under the 0.2 s limit
+    record.record(tmp_path / "r.wav", pa=pa, boost=False)
+    assert "watchdog" not in [e[0] for e in events(tmp_path / "r.wav")]
+    assert not any(t.name == "read-watchdog" for t in threading.enumerate())  # stopped with its segment
+    assert frames_of(tmp_path / "r.wav")[0] == 40 * 1024
 
 
 def test_record_logs_the_priority_it_got(tmp_path, fake_logger, monkeypatch):
