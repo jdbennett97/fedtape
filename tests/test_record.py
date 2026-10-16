@@ -8,6 +8,8 @@ import pytest
 
 import record
 
+pytestmark = pytest.mark.usefixtures("no_network")
+
 RATE = 48000
 
 

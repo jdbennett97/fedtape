@@ -9,7 +9,9 @@ QueryPerformanceCounter: the clock time.perf_counter_ns reads). The loopback is 
 (a 4096-frame buffer, 1024-frame reads, QPC after each read); each chirp is found in it with a matched filter, and
 record.py's envelope line gives its time. offset = that time - the chirp's hand-over time (callback time + its place
 in the buffer / rate). Both streams run on one sample clock, so every chirp must sit the same number of frames later
-in the loopback than in the output (checked: a loss or a resample would break it).
+in the loopback than in the output: a loss or a resample between the first and last chirp would break it. The line
+uses only the reads from the first chirp on, so audio lost before it can't move the result (it is reported as
+lead_in_shift_ms). The result must come from the final setup's device, the Realtek speakers (checklist A4).
 
 It is not corrected for: it goes into the live capture's uncertainty as a one-sided term of at most the largest
 offset (Decision 6). A sound can't be heard before it is handed over, so the log is at most this much later than
@@ -34,6 +36,7 @@ CHIRP_S, F0_HZ, F1_HZ, LEVEL_DBFS = 0.003, 1000, 6000, -26
 N_CHIRPS, SPACING_S, LEAD_S, TAIL_S = 20, 0.45, 1.0, 1.0
 SAME_CLOCK_FRAMES = 0.5  # every chirp the same number of frames later in the loopback, to half a frame
 MIN_Z = 8  # a chirp's filter peak must stand this many robust sd above the noise (pure noise peaks at ~5)
+EXPECTED_DEVICE = "Speakers (Realtek(R) Audio) [Loopback]"  # the final setup's output (checklist A4, E2)
 
 
 def chirp(rate):
@@ -91,19 +94,24 @@ def find_chirps(x, template, n, min_gap, min_z=MIN_Z):
 
 def offsets(starts, hits, found, f, t, rate):
     """Per chirp: loopback time on record.py's envelope line minus hand-over time, in ms (also against PortAudio's
-    DAC estimate), and how many frames later it sits in the loopback than in the output."""
+    DAC estimate), and how many frames later it sits in the loopback than in the output. The line uses only the reads
+    from the first chirp on, the stretch where the same-clock check rules out a loss: audio lost before the first
+    chirp would otherwise date every chirp too early and shrink the bound (review 2026-10-16, ops-tools-1). Also
+    returns how much later those reads sit than the lead-in's (about 0, or the audio lost before the first chirp)."""
     f, t = np.asarray(f), np.asarray(t)
-    steps = record.loss_steps(f, t, rate)[0]
+    after = f > found[0]
     # ~12 s: audio clock and QPC agree to < 0.1 ms over it, so the nominal rate through the earliest read (one
     # window) is steadier than a slope fitted through one or two window minima
-    line = record.envelope(f, t, rate, window_s=10**9)
+    line = record.envelope(f[after], t[after], rate, window_s=10**9)
+    r = (t - t[0]) - (f - f[0]) * (1e9 / rate)
+    lead_in_ms = (r[after].min() - r[~after].min()) / 1e6 if (~after).any() else 0.0
     out = []
     for k, (s, pos) in enumerate(zip(starts, found)):
         cur, dac, a = hits[k]
         heard = float(line.at(0)) + line.b * pos  # the envelope at a fractional loopback frame
         out.append({"chirp": k, "offset_ms": (heard - (cur * 1e9 + a / rate * 1e9)) / 1e6,
                     "vs_dac_ms": (heard - (dac * 1e9 + a / rate * 1e9)) / 1e6, "frames_later": pos - s})
-    return out, steps
+    return out, lead_in_ms
 
 
 def _stats(v):
@@ -112,13 +120,15 @@ def _stats(v):
             "min": round(float(v.min()), 2), "max": round(float(v.max()), 2)}
 
 
-def summarize(per, steps, n_played, device, rate):
+def summarize(per, lead_in_ms, n_played, device, rate, expect_device=EXPECTED_DEVICE):
     lag = np.array([p["frames_later"] for p in per])
     same = bool(len(lag) and np.ptp(lag) <= 2 * SAME_CLOCK_FRAMES)
-    ok = len(per) == n_played and same and not steps
-    return {"device": device, "rate": rate, "chirps_played": n_played, "chirps_found": len(per),
-            "same_clock": same, "frames_later_range": round(float(np.ptp(lag)), 3) if len(lag) else None,
-            "lost_audio": [{"at_s": round(a, 1), "step_ms": round(d / 1e6, 1)} for a, d in steps],
+    right_device = expect_device is None or device == expect_device
+    ok = len(per) == n_played and same and right_device
+    return {"device": device, "right_device": right_device, "rate": rate, "chirps_played": n_played,
+            "chirps_found": len(per), "same_clock": same,
+            "frames_later_range": round(float(np.ptp(lag)), 3) if len(lag) else None,
+            "lead_in_shift_ms": round(lead_in_ms, 1),  # audio lost before the first chirp (not used, so harmless)
             "offset_ms": _stats([p["offset_ms"] for p in per]), "vs_dac_ms": _stats([p["vs_dac_ms"] for p in per]),
             "bound_ms": round(max(p["offset_ms"] for p in per), 1), "ok": ok,
             "measured_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -126,8 +136,9 @@ def summarize(per, steps, n_played, device, rate):
                        "(Gate R: a one-sided term in the live uncertainty, not corrected)"}
 
 
-def measure(pa=None, qpc=time.perf_counter_ns, seed=0):
-    """Play the chirps and read the loopback as record.py does; returns the summary."""
+def measure(pa=None, qpc=time.perf_counter_ns, seed=0, expect_device=EXPECTED_DEVICE):
+    """Play the chirps and read the loopback as record.py does; returns the summary. `expect_device`: the loopback
+    the result must come from (the final setup's), or None for any."""
     if pa is None:
         import pyaudiowpatch as pa
     p = pa.PyAudio()
@@ -160,18 +171,19 @@ def measure(pa=None, qpc=time.perf_counter_ns, seed=0):
     if len(found) != len(starts) or len(player.hits) != len(starts):
         return {"device": loop["name"], "rate": rate, "chirps_played": len(player.hits), "chirps_found": len(found),
                 "ok": False, "problem": "not every chirp was found: is the volume up and nothing else playing?"}
-    per, steps = offsets(starts, player.hits, found, f, t, rate)
-    return summarize(per, steps, len(starts), loop["name"], rate)
+    per, lead_in_ms = offsets(starts, player.hits, found, f, t, rate)
+    return summarize(per, lead_in_ms, len(starts), loop["name"], rate, expect_device)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", help="save the summary here (write-once JSON)")
+    ap.add_argument("--device", default=EXPECTED_DEVICE, help="the loopback it must measure (default %(default)s; \"\" for any)")
     args = ap.parse_args()
     out = Path(args.out) if args.out else None
     if out and out.exists():
         sys.exit(f"{out} exists")
-    r = measure()
+    r = measure(expect_device=args.device or None)  # --device "": any device
     print(json.dumps(r, indent=2))
     if out:
         out.parent.mkdir(parents=True, exist_ok=True)

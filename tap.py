@@ -1,16 +1,19 @@
-"""Stream-delay dry run (Gate R, Decision 5): press Space at each on-screen minute change of a live stream.
+"""Stream-delay dry run (Gate R, Decision 5): press t at each on-screen minute change of a live stream.
 
-    uv run python tap.py --out data/derived/recorder_tests/tap_2026-10-20.csv   # Space = the minute changed, q = done
+    uv run python tap.py --out data/derived/recorder_tests/tap_2026-10-20.csv   # t = the minute changed, q = done
     uv run python tap.py --report data/derived/recorder_tests/tap_2026-10-20.csv
 
 Watch a free c-span.org livestream of a federal event (no sign-in). Each time C-SPAN's clock bug shows a new minute,
-press Space: the tool logs that moment on QPC (time.perf_counter_ns) and, through clock.py's NIST samples (a burst
-before, one every 5 minutes, a burst after), in UTC. Nothing is recorded: no audio, no video, only key times.
+press t: the tool logs that moment on QPC (time.perf_counter_ns) and, through clock.py's NIST samples (a burst
+before, one every 5 minutes, a burst after), in UTC. Nothing is recorded: no audio, no video, only key times. Keys
+reach the tool only while this terminal has focus: start the stream, then click the terminal; each press prints its
+number. (Not Space: it pauses most web players, review 2026-10-16.)
 
 A press at UTC u means the picture showed minute M:00 then, so the stream runs u - M:00 behind real time, plus your
-reaction time (about 0.2 s, one-sided) and any error in C-SPAN's own clock. The delays are taken modulo a minute
-(the stream is assumed less than 60 s behind, as the Oct 28 gate assumes) and unwrapped around their median, so a
-delay near 0 or 60 s doesn't split. On Oct 28 the same QPC->UTC line dates the Fed stream's capture instead.
+reaction time (about 0.2 s, one-sided) and any error in C-SPAN's own clock. The delays are taken modulo a minute: the
+stream is assumed 0-60 s behind, as the Oct 28 gate assumes, so a delay is never reported negative, and a median
+within 5 s of a whole minute is flagged as ambiguous (it could be a minute more). On Oct 28 the same QPC->UTC line
+dates the Fed stream's capture instead.
 """
 import argparse
 import csv
@@ -24,7 +27,8 @@ import numpy as np
 import clock
 
 MIN_NS = 60 * 10**9
-TAP_KEYS = {" "}
+TAP_KEYS = {"t", "T"}
+AMBIGUOUS_S = 5  # a median delay this close to a whole minute could be a minute more
 QUIT_KEYS = {"q", "Q", "\x1b", "\x03"}  # q, Esc, Ctrl+C (getwch hands Ctrl+C over as a character)
 
 
@@ -40,19 +44,19 @@ def keys():
                 msvcrt.getwch()
                 continue
             yield k, t
-    else:  # elsewhere: one line per press (Enter), "q" to stop
+    else:  # elsewhere: one line per press ("t" + Enter), "q" to stop
         for line in sys.stdin:
-            yield (" " if not line.strip() else line.strip()[0]), time.perf_counter_ns()
+            yield (line.strip()[:1] or " "), time.perf_counter_ns()
 
 
 def tap(path, key_source=None, out=print, wall=None):
-    """Log Space presses to `path` (write-once CSV: n, qpc_ns, wall_ns) until q or Esc. Returns the QPC times."""
+    """Log t presses to `path` (write-once CSV: n, qpc_ns, wall_ns) until q or Esc. Returns the QPC times."""
     key_source, wall = key_source or keys(), wall or clock.precise_time_ns
     presses = []
     with open(path, "x", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["n", "qpc_ns", "wall_ns"])
-        out("Space at each minute change on the stream's clock; q when done.")
+        out("Press t at each minute change on the stream's clock, with THIS window focused (click it); q when done.")
         for k, q in key_source:
             if k in QUIT_KEYS:
                 break
@@ -68,11 +72,13 @@ def tap(path, key_source=None, out=print, wall=None):
 
 def delays(utc_ns):
     """Each press's delay behind its minute, in s: UTC modulo 60 s, unwrapped to within 30 s of their circular mean
-    (so presses straddling a whole minute, at 59.9 and 0.1 s, come out as 59.9 and 60.1)."""
+    so presses straddling a whole minute stay together, then moved up a minute if any came out negative (a stream
+    can't run ahead): 59.9 and 0.1 s give 59.9 and 60.1, and so do 59.95 and 0.05."""
     sub = np.array([u % MIN_NS for u in utc_ns], float) / 1e9
     ang = sub / 60 * 2 * np.pi
     center = (np.angle(np.exp(1j * ang).mean()) / (2 * np.pi) * 60) % 60
-    return center + (sub - center + 30) % 60 - 30
+    out = center + (sub - center + 30) % 60 - 30
+    return out + 60 if (out < 0).any() else out
 
 
 def report(path):
@@ -88,8 +94,10 @@ def report(path):
     line = clock.Line(**chk["line"])
     utc = [line.utc_ns(q) for q in presses]
     d = delays(utc)
-    out.update(delays_s=[round(float(x), 2) for x in d], median_delay_s=round(float(np.median(d)), 2),
+    med = float(np.median(d))
+    out.update(delays_s=[round(float(x), 2) for x in d], median_delay_s=round(med, 2),
                spread_s=round(float(d.max() - d.min()), 2),
+               ambiguous=bool(min(med % 60, 60 - med % 60) < AMBIGUOUS_S),  # near a whole minute: maybe a minute more
                note="delay = stream behind real time + reaction (~0.2 s) + the network clock's own error; "
                     "taken modulo 60 s",
                first_press_utc=clock.utc_iso(utc[0]))

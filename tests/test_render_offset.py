@@ -7,6 +7,9 @@ import numpy as np
 
 sys.path.append(str(Path(__file__).resolve().parent.parent / "tools"))  # appended: tools/mutate.py's copy wins
 import render_offset as ro  # noqa: E402
+import pytest  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("no_network")
 
 RATE = 48000
 Q0 = 4 * 10**12
@@ -94,7 +97,7 @@ class SimPA:
 
 
 SPK = {"index": 1, "name": "Speakers", "maxOutputChannels": 2, "defaultSampleRate": 48000.0, "isLoopbackDevice": False}
-LOOP = {"index": 2, "name": "Speakers [Loopback]", "maxInputChannels": 2, "defaultSampleRate": 48000.0,
+LOOP = {"index": 2, "name": "Speakers (Realtek(R) Audio) [Loopback]", "maxInputChannels": 2, "defaultSampleRate": 48000.0,
         "isLoopbackDevice": True}
 
 
@@ -154,7 +157,8 @@ class SimMic(SimOut):
 def test_the_offset_is_render_delay_plus_hand_over_lead():
     pa = SimPA()
     r = ro.measure(pa, qpc=lambda: int(pa.now))
-    assert r["ok"] and r["chirps_found"] == 20 and r["same_clock"] and r["lost_audio"] == []
+    assert r["ok"] and r["chirps_found"] == 20 and r["same_clock"] and r["right_device"]
+    assert abs(r["lead_in_shift_ms"]) < 3  # nothing lost before the first chirp
     assert abs(r["offset_ms"]["mean"] - 70) < 1 and 0.5 < r["offset_ms"]["sd"] < 2  # 50 ms lead + 20 ms render
     assert abs(r["vs_dac_ms"]["mean"] - 30) < 1
     assert r["bound_ms"] == round(r["offset_ms"]["max"], 1) > r["offset_ms"]["mean"] + 0.5  # the largest, not the mean
@@ -165,6 +169,40 @@ def test_a_lost_packet_breaks_the_same_clock_check():
     pa = SimPA(drop_at=5 * RATE)
     r = ro.measure(pa, qpc=lambda: int(pa.now))
     assert r["same_clock"] is False and r["frames_later_range"] > 400 and r["ok"] is False
+
+
+def test_audio_lost_before_the_first_chirp_cannot_shrink_the_bound():
+    """Review 2026-10-16 (ops-tools-1): a lost packet in the lead-in shifted every chirp alike (so the same-clock check
+    passed), and the line anchored on a read from before it dated them all 10 ms early, an understated bound."""
+    pa = SimPA(drop_at=int(0.5 * RATE))
+    r = ro.measure(pa, qpc=lambda: int(pa.now))
+    assert r["ok"] and r["same_clock"] and abs(r["offset_ms"]["mean"] - 70) < 1  # unchanged by the loss
+    assert 9 < r["lead_in_shift_ms"] < 11  # and the loss itself is reported
+
+
+def test_only_the_final_setups_device_counts():
+    pa = SimPA()
+    pa_pyaudio = pa.PyAudio
+    other = {**LOOP, "name": "Headphones (AirPods Pro) [Loopback]"}
+    pa.PyAudio = lambda: type("P", (SimPyAudio,), {"get_wasapi_loopback_analogue_by_dict": lambda self, i: other})(pa)
+    r = ro.measure(pa, qpc=lambda: int(pa.now))
+    assert r["ok"] is False and r["right_device"] is False and r["device"] == other["name"]
+    pa = SimPA()
+    pa.PyAudio = lambda: type("P", (SimPyAudio,), {"get_wasapi_loopback_analogue_by_dict": lambda self, i: other})(pa)
+    assert ro.measure(pa, qpc=lambda: int(pa.now), expect_device=None)["ok"] is True  # --device '' : any device
+
+
+def test_the_command_line_checks_the_device_and_saves_once(tmp_path, monkeypatch, capsys):
+    asked = []
+    monkeypatch.setattr(ro, "measure", lambda expect_device: asked.append(expect_device) or {"ok": True})
+    monkeypatch.setattr(ro.sys, "argv", ["render_offset.py", "--out", str(tmp_path / "r.json")])
+    ro.main()
+    monkeypatch.setattr(ro.sys, "argv", ["render_offset.py", "--device", ""])
+    ro.main()
+    assert asked == [ro.EXPECTED_DEVICE, None] and (tmp_path / "r.json").read_text().strip().startswith("{")
+    monkeypatch.setattr(ro.sys, "argv", ["render_offset.py", "--out", str(tmp_path / "r.json")])
+    with pytest.raises(SystemExit):  # write-once
+        ro.main()
 
 
 def test_chirps_too_quiet_to_find_are_reported():
