@@ -44,14 +44,14 @@ def run(mutant, work, files):
     d = work / mid
     d.mkdir()
     for f in files:
-        shutil.copy(ROOT / f, d / f)
+        shutil.copy(ROOT / f, d / Path(f).name)  # flat: tools/x.py is imported as x, like the rest
     line = None
     if mutant:
         try:
-            out, line = apply((d / file).read_text(encoding="utf-8"), old, new)
+            out, line = apply((d / Path(file).name).read_text(encoding="utf-8"), old, new)
         except ValueError as e:
             return {"id": mid, "file": file, "what": what, "stale": str(e)}
-        (d / file).write_text(out, encoding="utf-8", newline="")
+        (d / Path(file).name).write_text(out, encoding="utf-8", newline="")
     t = time.time()
     try:
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",

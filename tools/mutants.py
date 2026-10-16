@@ -4,9 +4,9 @@ change a line a mutant targets, update the mutant (and add mutants for new code 
 
 Step 6b (2026-10-06): app.py and sync.js. A = app.py, J = sync.js's pure helpers, B and N = its browser half (run
 under node on the fake page in tests/sync_page.js), S = sentinels that must fail (a syntax error in each file).
-Gate R (2026-10-16): C = clock.py, R = record.py, T = tap.py."""
+Gate R (2026-10-16): C = clock.py, R = record.py, T = tap.py, O = tools/render_offset.py."""
 
-TESTS = ["tests/test_clock.py", "tests/test_record.py", "tests/test_tap.py", "tests/test_app.py",
+TESTS = ["tests/test_clock.py", "tests/test_record.py", "tests/test_tap.py", "tests/test_render_offset.py", "tests/test_app.py",
          "tests/test_sync_js.py"]  # what each mutant runs against (fast ones first: pytest -x stops at the first fail)
 
 # (id, file, the exact text to change, what to change it to, what it breaks)
@@ -894,10 +894,86 @@ MUTANTS = [
      'w.writerow([len(presses), q, wall()])',
      'w.writerow([len(presses), q, q])',
      'the wall-clock column holds QPC'),
+
+    # Gate R (2026-10-16): tools/render_offset.py, O = the one-time render offset measurement
+    ('S06', 'tools/render_offset.py',
+     'def chirp(rate):',
+     'def chirp(rate:',
+     'syntax error'),
+    ('O01', 'tools/render_offset.py',
+     'CHIRP_S, F0_HZ, F1_HZ, LEVEL_DBFS = 0.003, 1000, 6000, -26',
+     'CHIRP_S, F0_HZ, F1_HZ, LEVEL_DBFS = 0.003, 1000, 6000, -20',
+     'chirps 6 dB louder'),
+    ('O02', 'tools/render_offset.py',
+     'buf[lo:hi] += self.tmpl[lo - a:hi - a]',
+     'buf[lo:hi] += self.tmpl[:hi - lo]',
+     'a chirp split across two buffers restarts in the second'),
+    ('O03', 'tools/render_offset.py',
+     '                if 0 <= a:',
+     '                if 0 < a:',
+     "a chirp on a buffer's first frame is never timed"),
+    ('O04', 'tools/render_offset.py',
+     'self.hits[k] = (time_info["current_time"], time_info["output_buffer_dac_time"], a)',
+     'self.hits[k] = (time_info["output_buffer_dac_time"], time_info["current_time"], a)',
+     "hand-over and DAC times swapped"),
+    ('O05', 'tools/render_offset.py',
+     'heard = float(line.at(0)) + line.b * pos',
+     'heard = float(line.at(0))',
+     "every chirp timed at the loopback's frame 0"),
+    ('O06', 'tools/render_offset.py',
+     '"offset_ms": (heard - (cur * 1e9 + a / rate * 1e9)) / 1e6',
+     '"offset_ms": (heard - cur * 1e9) / 1e6',
+     "the chirp's place in its buffer is ignored (up to 21 ms)"),
+    ('O07', 'tools/render_offset.py',
+     'found.append(i + (0.5 * (y0 - y2) / den if den else 0.0))',
+     'found.append(i)',
+     'chirps found to the whole frame only'),
+    ('O08', 'tools/render_offset.py',
+     '        if c2[i] <= min_z * noise:\n            break',
+     '        if False:\n            break',
+     'noise peaks taken for chirps when the volume is off'),
+    ('O09', 'tools/render_offset.py',
+     'MIN_Z = 8',
+     'MIN_Z = 30',
+     'quiet chirps (loopback is after the volume) rejected as noise'),
+    ('O10', 'tools/render_offset.py',
+     'same = bool(len(lag) and np.ptp(lag) <= 2 * SAME_CLOCK_FRAMES)',
+     'same = bool(len(lag))',
+     'a lost packet or a resample goes unnoticed'),
+    ('O11', 'tools/render_offset.py',
+     'ok = len(per) == n_played and same and not steps',
+     'ok = len(per) == n_played',
+     "the result is ok even when the two streams' frames don't line up"),
+    ('O12', 'tools/render_offset.py',
+     'if int(speaker["defaultSampleRate"]) != rate:',
+     'if False:',
+     'output and loopback at different rates are compared frame for frame'),
+    ('O13', 'tools/render_offset.py',
+     'need = starts[-1] + len(tmpl) + round(TAIL_S * rate)',
+     'need = starts[-1]',
+     'the loopback stops before the last chirp arrives'),
+    ('O14', 'tools/render_offset.py',
+     '"bound_ms": round(max(p["offset_ms"] for p in per), 1)',
+     '"bound_ms": round(float(np.mean([p["offset_ms"] for p in per])), 1)',
+     "the bound is the mean, not the largest offset"),
+    ('O15', 'tools/render_offset.py',
+     '"frames_later": pos - s})',
+     '"frames_later": pos})',
+     "frames later counted from the loopback's start, not the chirp's output frame"),
+    ('O16', 'tools/render_offset.py',
+     'c2[max(0, i - min_gap):i + min_gap] = 0',
+     'c2[i] = 0',
+     "one chirp's neighbouring samples taken for the next chirps"),
+    ('O17', 'tools/render_offset.py',
+     '    return sorted(found)',
+     '    return found',
+     'chirps listed strongest first, so matched to the wrong ones'),
 ]
 
 # Mutants no test can catch because they change nothing observable, with the reason
 EQUIVALENT = {
     'J04': "wordAt's shortcut only checks the current word: slower, never wrong (the binary search answers the same)",
     'N03': 'during a seek the jumping flag already keeps any step from counting as playback',
+    'O13': 'the loopback opens after the output is already playing, so it is always ahead of it: the 1 s tail after '
+           'the last chirp is a margin, never what captures it',
 }
