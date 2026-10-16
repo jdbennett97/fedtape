@@ -248,11 +248,13 @@ HEADPHONES = {"index": 7, "name": "Headphones (Realtek(R) Audio)", "maxOutputCha
 class FakePA:
     paInt16, paWASAPI, paContinue = 8, 13, 0
 
-    def __init__(self, segments, missing=0, open_error=None, read_s=0.0):
+    def __init__(self, segments, missing=0, open_error=None, read_s=0.0, keepalive_stop=None):
         """segments: per loopback opened, (reads, what ends them: an exception instance, a Hang, or None to read
         forever). missing: how many PyAudio instances, after the first, can't find the speaker (a device that's
-        gone). read_s: how long each read takes."""
+        gone). read_s: how long each read takes. keepalive_stop: raised (once) by the first keepalive's
+        stop_stream(), e.g. a second Ctrl+C landing during the teardown."""
         self.segments, self.missing, self.open_error, self.read_s = list(segments), missing, open_error, read_s
+        self.keepalive_stop = keepalive_stop
         self.alive = self.max_alive = self.instances = 0
         self.opens, self.streams, self.log = [], [], []
 
@@ -330,6 +332,9 @@ class FakeStream:
     def stop_stream(self):
         self.pa.log.append("stop")
         self.unblocked.set()
+        if self.kw.get("output") and self.pa.keepalive_stop is not None:
+            e, self.pa.keepalive_stop = self.pa.keepalive_stop, None
+            raise e
         if self.failed:
             raise OSError("Stream not open")
 
@@ -442,8 +447,39 @@ def test_a_bug_while_reopening_is_raised_not_retried(tmp_path, fake_logger, monk
     assert calls == [None, SPEAKER["name"]]  # one reopen attempt, then the bug surfaces
 
 
+def test_a_second_ctrl_c_in_the_teardown_keeps_the_recording(tmp_path, fake_logger):
+    """Review 2026-10-16 (recorder-1): a KeyboardInterrupt inside the teardown skipped terminate() and lost the
+    segment, and the 'nothing recorded' cleanup then deleted a full recording's events and NIST samples."""
+    pa = FakePA([(500, KeyboardInterrupt())], keepalive_stop=KeyboardInterrupt())
+    segs = record.record(tmp_path / "r.wav", pa=pa, boost=False)
+    assert [s[0].name for s in segs] == ["r.wav"] and frames_of(tmp_path / "r.wav")[0] == 500 * 1024
+    assert (tmp_path / "r.events.csv").exists() and (tmp_path / "r.ntp_during.csv").exists()
+    assert pa.log[-1] == "terminate" and pa.alive == 0  # every step still ran
+
+
+def test_an_error_mid_segment_keeps_its_files_and_is_not_retried(tmp_path, fake_logger, monkeypatch):
+    pa = FakePA([(4, RuntimeError("the real problem"))])
+    with pytest.raises(RuntimeError):
+        record.record(tmp_path / "r.wav", pa=pa, boost=False)
+    assert (tmp_path / "r.events.csv").exists() and (tmp_path / "r.ntp_during.csv").exists()
+    calls = []
+    real = wave.Wave_write.writeframes
+
+    def full_disk(self, data):
+        calls.append(1)
+        if len(calls) > 3:
+            raise OSError(28, "No space left on device")
+        real(self, data)
+
+    monkeypatch.setattr(wave.Wave_write, "writeframes", full_disk)
+    pa = FakePA([(10, OSError("unplugged")), (10, KeyboardInterrupt())])
+    with pytest.raises(OSError, match="No space"):  # not taken for a device that's gone, so not retried forever
+        record.record(tmp_path / "d.wav", seconds=2, pa=pa, boost=False)
+    assert (tmp_path / "d.events.csv").exists() and pa.instances == 1
+
+
 def test_record_refuses_any_existing_file_before_starting(tmp_path, fake_logger):
-    for name in ("r.events.csv", "r.ntp_during.csv", "r.seg2.wav"):
+    for name in ("r.events.csv", "r.ntp_during.csv", "r.seg2.wav", "r.clock.csv", "r.seg2.clock.csv"):
         (tmp_path / name).touch()
         with pytest.raises(FileExistsError, match=name):
             record.record(tmp_path / "r.wav", pa=FakePA([]), boost=False)
@@ -515,6 +551,94 @@ def test_raise_priority_takes_effect():
                          env={**os.environ, "PYTHONPATH": os.pathsep.join([here, str(record.config.ROOT)])}).stdout
     # control execution speed and timer resolution, with neither throttled
     assert out.strip() == "{'above_normal_priority': True, 'power_throttling_off': True} 0x8000 True [1, 5, 0]"
+
+
+def test_rerunning_the_live_command_leaves_the_manifest_alone(tmp_path, monkeypatch, fake_logger):
+    """Review 2026-10-16 (recorder-2): a rerun's write-once refusal used to relabel the good capture 'partial'."""
+    import json
+
+    import clock
+    import fetch
+
+    monkeypatch.setattr(fetch, "RAW", tmp_path)
+    monkeypatch.setattr(clock, "today", lambda: "2026-10-28")
+    real = record.record
+    monkeypatch.setattr(record, "record", lambda out, seconds: real(out, seconds, pa=FakePA([(30, KeyboardInterrupt())]),
+                                                                     boost=False))
+    monkeypatch.setattr(record.sys, "argv", ["record.py", "--date", "2026-10-28"])
+    record.main()
+    manifest = tmp_path / "2026-10-28" / "MANIFEST.json"
+    first = json.loads(manifest.read_text())
+    assert "partial" not in first["audio.wav"] and "Loopback" in first["audio.wav"]["source"]
+    with pytest.raises(FileExistsError):
+        record.main()
+    assert json.loads(manifest.read_text()) == first
+    monkeypatch.setattr(record.sys, "argv", ["record.py", "--date", "2026-10-29"])  # tomorrow: a slip in a rehearsal
+    with pytest.raises(SystemExit, match="in the future"):
+        record.main()
+
+
+def test_check_skips_segments_that_hold_no_audio(tmp_path, fake_logger):
+    """Review 2026-10-16 (recorder-3): a reopen that read nothing made every later check crash."""
+    pa = FakePA([(30, OSError("unplugged")), (0, OSError("still resetting")), (30, KeyboardInterrupt())])
+    segs = record.record(tmp_path / "r.wav", pa=pa, boost=False)
+    assert [s[0].name for s in segs] == ["r.wav", "r.seg2.wav", "r.seg3.wav"]
+    r = record.check(tmp_path / "r.wav")
+    assert r["segments"] == 3 and r["empty_segments"] == ["r.seg2.wav"] and len(r["segment_gaps_s"]) == 1
+    record.record(tmp_path / "n.wav", pa=FakePA([(0, KeyboardInterrupt())]), boost=False)  # Ctrl+C before any read
+    assert record.check(tmp_path / "n.wav") == {"segments": 1, "empty_segments": ["n.wav"],
+                                                "problem": "no segment holds any audio"}
+
+
+def test_silence_on_either_side_of_a_device_error_is_a_stall(tmp_path):
+    """Review 2026-10-16 (recorder-4): stalls were judged by each segment's own speech span."""
+    write_wav(tmp_path / "a.wav", np.concatenate([noise(20), dither(0.6)]))
+    steady_log(tmp_path / "a.clock.csv", 20.6)
+    write_wav(tmp_path / "a.seg2.wav", np.concatenate([dither(0.8), noise(20), dither(2)]))  # the tail: not a stall
+    steady_log(tmp_path / "a.seg2.clock.csv", 22.8, t0=T0 + 21_000_000_000)
+    r = record.check(tmp_path / "a.wav")
+    assert r["stalls"] == [{"segment": "a.wav", "at_s": 20.0, "length_s": 0.6},
+                           {"segment": "a.seg2.wav", "at_s": 0.0, "length_s": 0.8}]
+
+
+def test_losses_in_short_segments_and_close_together_are_found():
+    """Review 2026-10-16 (differential-1, -2): a fitted slope hid losses in segments under ~90 s, and two losses
+    under ~45 s apart came out as one step between them."""
+    for seconds in (30, 60):
+        for seed in range(5):
+            f, t = reads(seconds, seed=seed, losses=[(seconds / 2, 10)])
+            (at, step), = record.loss_steps(f, t, RATE)[0]
+            assert abs(at - seconds / 2) <= 2 and abs(step - 10e6) < 1.5e6, (seconds, seed, at, step)
+    for gap in (31, 40):
+        f, t = reads(4200, seed=gap, losses=[(2000, 10), (2000 + gap, 10)])
+        steps = record.loss_steps(f, t, RATE)[0]
+        assert [round(a) for a, _ in steps] in ([2000, 2000 + gap], [2001, 2000 + gap], [2000, 2001 + gap]), steps
+        assert all(abs(d - 10e6) < 2e6 for _, d in steps), steps
+    f, t = reads(600, seed=3, losses=[(596.5, 10)])  # 3.5 s before the end: still sized right
+    (at, step), = record.loss_steps(f, t, RATE)[0]
+    assert abs(at - 596.5) <= 1 and abs(step - 10e6) < 2e6
+
+
+def test_the_envelope_keeps_each_stretch_s_own_offset():
+    """Review 2026-10-16 (recorder-6, differential-4): frame 0 lost its offset when the first stretch had no window
+    minimum, and the end of a segment after a loss was placed early by the loss."""
+    f, t = reads(130, losses=[(5, 10), (60, 100)])
+    steps, line = record.loss_steps(f, t, RATE)
+    assert [round(a) for a, _ in steps] == [5, 60]
+    assert abs(float(line.at(0)) - T0) < 1e6  # frame 0: before both losses
+    end = float(line.at(f[-1])) - (T0 + f[-1] / RATE * 1e9)
+    assert abs(end - 110e6) < 2e6  # the last frame: after both, 110 ms later than the audio alone says
+
+
+def test_segment_gaps_count_only_the_gap(tmp_path):
+    write_wav(tmp_path / "a.wav", noise(130))
+    f, t = reads(130, losses=[(60, 100)])
+    write_log(tmp_path / "a.clock.csv", [(10**18 + int(q), int(n), int(q)) for n, q in zip(f, t)])
+    end = T0 + f[-1] / RATE * 1e9 + 100e6  # when the first segment's last frame was really there
+    write_wav(tmp_path / "a.seg2.wav", noise(20))
+    steady_log(tmp_path / "a.seg2.clock.csv", 20, t0=int(end + 1e9))  # 1.000 s later
+    gap = record.check(tmp_path / "a.wav")["segment_gaps_s"][0]
+    assert 0.98 < gap < 1.02, gap  # not 1.1: the 100 ms lost inside the first segment is reported there
 
 
 def test_log_capture_logs_every_segment_and_side_file_once(tmp_path, monkeypatch, fake_logger):

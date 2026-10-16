@@ -39,6 +39,7 @@ import re
 import sys
 import threading
 import time
+import warnings
 import wave
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -129,19 +130,20 @@ def _devices(p, pa, speaker_name=None):
 def _close(streams, p, events=None):
     """Stop and close every stream, then terminate PortAudio, each in its own try. After a read error PyAudio has
     already closed the stream, so stop_stream() raises 'Stream not open': it used to hide the real error and skip
-    terminate(), and a reopen needs every PyAudio instance terminated (Pa_Initialize is reference-counted)."""
-    for s in reversed(streams):
-        for step in (s.stop_stream, s.close):
-            try:
-                step()
-            except Exception as e:  # noqa: BLE001 - never mask the error that got us here
-                if events:
-                    events.add("close_error", f"{step.__name__}: {e!r}")
-    try:
-        p.terminate()
-    except Exception as e:  # noqa: BLE001
-        if events:
-            events.add("close_error", f"terminate: {e!r}")
+    terminate(), and a reopen needs every PyAudio instance terminated (Pa_Initialize is reference-counted). A Ctrl+C
+    (a second press, say) during this is held until every step has run, then raised."""
+    steps = [step for s in reversed(streams) for step in (s.stop_stream, s.close)] + [p.terminate]
+    interrupted = False
+    for step in steps:
+        try:
+            step()
+        except KeyboardInterrupt:
+            interrupted = True
+        except Exception as e:  # noqa: BLE001 - never mask the error that got us here
+            if events:
+                events.add("close_error", f"{step.__name__}: {e!r}")
+    if interrupted:
+        raise KeyboardInterrupt
 
 
 class Watchdog:
@@ -181,9 +183,10 @@ class Watchdog:
             self._thread.join(WATCHDOG_POLL_S + 1)
 
 
-def _segment(pa, wav_path, speaker_name, stop_at, events):
-    """One unbroken stretch of audio: open the devices, record until `stop_at`, Ctrl+C or a device error. Returns
-    ((wav, log, device), speaker name, how it ended: 'done', 'stopped' or 'device error')."""
+def _segment(pa, wav_path, speaker_name, stop_at, events, made):
+    """One unbroken stretch of audio: open the devices, record until `stop_at`, Ctrl+C or a device error. The
+    segment's (wav, log, device) goes into `made` as soon as its files exist, so an interrupted teardown can't lose
+    it. Returns (speaker name, how it ended: 'done', 'stopped' or 'device error')."""
     p = pa.PyAudio()
     streams = []
     try:
@@ -200,10 +203,12 @@ def _segment(pa, wav_path, speaker_name, stop_at, events):
         events.add("segment", f"{wav_path.name}: {loop['name']} at {rate} Hz x{channels}")
         print(f"recording {loop['name']} at {rate} Hz x{channels} -> {wav_path}  (Ctrl+C to stop)", flush=True)
         frames, ended = 0, "done"
-        with open(wav_path, "xb") as raw, wave.open(raw, "wb") as wav, open(log_path, "x") as log:
+        # the log first: if it can't be created, no half-made WAV turns the error into wave.Error
+        with open(log_path, "x") as log, open(wav_path, "xb") as raw, wave.open(raw, "wb") as wav:
             wav.setnchannels(channels)
             wav.setsampwidth(2)
             wav.setframerate(rate)
+            made.append((wav_path, log_path, loop["name"]))
             # time_ns: Windows' precise wall clock, for reference; mono_ns: QPC, which anchors the audio
             log.write("time_ns,cumulative_frames,mono_ns\n")
             dog = Watchdog(mic, events)
@@ -230,7 +235,7 @@ def _segment(pa, wav_path, speaker_name, stop_at, events):
                 ended = "stopped"
             finally:
                 dog.stop()
-        return (wav_path, log_path, loop["name"]), speaker["name"], ended
+        return speaker["name"], ended
     finally:
         _close(streams, p, events)
 
@@ -240,38 +245,48 @@ def segment_path(out, k):
     return out if k == 1 else out.with_name(f"{out.stem}.seg{k}{out.suffix}")
 
 
+def refuse_existing(out):
+    """Raise FileExistsError if any file this recording may write exists: recordings are write-once. Clock logs and
+    segments included: a leftover seg2 would otherwise look like a device that never comes back (FileExistsError is
+    an OSError) and the recorder would retry it forever."""
+    out = Path(out)
+    segs = segments_of(out)
+    logs = [s.with_suffix(".clock.csv") for s in segs] + list(out.parent.glob(f"{out.stem}.seg*.clock.csv"))
+    for p in (out, out.with_suffix(".events.csv"), out.with_suffix(".ntp_during.csv"), *segs[1:], *logs):
+        if p.exists():
+            raise FileExistsError(f"{p} exists; recordings are write-once")
+
+
 def record(out, seconds=None, pa=None, boost=True):
     """Record until `seconds` or Ctrl+C. Returns the segments [(wav, log, device)]: one, unless a device error made it
     continue into <stem>.seg2.wav, ... The first open must succeed (else its error is raised and nothing is left
-    behind); after a device error the same device is retried every second until it's back or the recording stops."""
+    behind); after a device error the same device is retried every second until it's back or the recording stops.
+    Only a failure to open the devices is retried: any other error (a full disk, say) is raised."""
     out = Path(out)
-    # every file this recording may write, segments included: a leftover seg2 would otherwise look like a device
-    # that never comes back (FileExistsError is an OSError) and the recorder would retry forever
-    for p in (out, out.with_suffix(".events.csv"), out.with_suffix(".ntp_during.csv"), *segments_of(out)[1:]):
-        if p.exists():
-            raise FileExistsError(f"{p} exists; recordings are write-once")
+    refuse_existing(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     if pa is None:
         import pyaudiowpatch as pa  # Windows-only; imported here so checks and tests run anywhere
     events = EventLog(out.with_suffix(".events.csv"))
     logger = clock.NtpLogger(out.with_suffix(".ntp_during.csv"), out.parent).start()
     stop_at = None if seconds is None else time.perf_counter() + seconds
-    segments, speaker, ended = [], None, "time up"
+    made, speaker, ended = [], None, "time up"
     try:
         events.add("start", f"python {sys.version.split()[0]}, chunk {CHUNK_FRAMES}, buffer {LOOPBACK_BUFFER_FRAMES}")
         if boost:
             events.add("priority", json.dumps(raise_priority()))
         while stop_at is None or time.perf_counter() < stop_at:
+            had = len(made)
             try:
-                seg, speaker, ended = _segment(pa, segment_path(out, len(segments) + 1), speaker, stop_at, events)
+                speaker, ended = _segment(pa, segment_path(out, had + 1), speaker, stop_at, events, made)
             except (OSError, LookupError) as e:
-                if not segments or isinstance(e, (KeyError, IndexError)):  # those LookupErrors are bugs, not devices
+                # retry only a reopen that failed before its files existed; those LookupErrors are bugs, not devices
+                if not made or len(made) > had or isinstance(e, (KeyError, IndexError)):
                     raise
                 events.add("reopen_failed", repr(e))
                 print(f"reopen failed ({e!r}); retrying in {REOPEN_WAIT_S:g} s", file=sys.stderr, flush=True)
                 time.sleep(REOPEN_WAIT_S)
                 continue
-            segments.append(seg)
             if ended != "device error":
                 break
         events.add("stop", ended)
@@ -280,10 +295,10 @@ def record(out, seconds=None, pa=None, boost=True):
     finally:
         logger.stop()
         events.close()
-        if not segments:  # nothing was recorded: leave nothing behind, so the same command can be run again
+        if not made and not out.exists():  # nothing was recorded: leave nothing behind, so the command can rerun
             for p in (events.path, logger.path):
                 p.unlink(missing_ok=True)
-    return segments
+    return made
 
 
 def play(wav_path, t0, t1, lead_s=0.25):
@@ -314,7 +329,9 @@ def play(wav_path, t0, t1, lead_s=0.25):
 
 
 def _clock_log(log_path):
-    return np.loadtxt(log_path, delimiter=",", skiprows=1, dtype=np.int64, ndmin=2)
+    with warnings.catch_warnings():  # a segment that read nothing has a header-only log: (0, 1), not a warning
+        warnings.simplefilter("ignore", UserWarning)
+        return np.loadtxt(log_path, delimiter=",", skiprows=1, dtype=np.int64, ndmin=2)
 
 
 def _elapsed(log):
@@ -343,16 +360,21 @@ def _wall_step(log):
 
 @dataclass(frozen=True)
 class Envelope:
-    """Read-return time (ns) of cumulative frame count n: t0 + a + b * (n - f0). Reads only ever return late (WASAPI
-    hands over 10 ms packets, a busy loop reads later still), so this line runs along the earliest reads, not the
-    average one: plain least squares sits ~5 ms late and tilts toward stalls."""
+    """Read-return time (ns) of cumulative frame count n: t0 + offset + b * (n - f0), where the offset is `a` up to
+    the first break and offsets[k] after break k (audio lost there: each later frame arrives that much later).
+    Reads only ever return late (WASAPI hands over 10 ms packets, a busy loop reads later still), so this line runs
+    along the earliest reads, not the average one: plain least squares sits ~5 ms late and tilts toward stalls."""
     t0: int
     f0: int
     a: float
     b: float  # ns per frame
+    breaks: tuple = ()  # frame counts: frame n <= breaks[0] is before the first loss
+    offsets: tuple = ()
 
     def at(self, n):
-        return self.t0 + self.a + self.b * (np.asarray(n, dtype=np.int64) - self.f0)
+        n = np.asarray(n, dtype=np.int64)
+        offset = np.r_[self.a, self.offsets][np.searchsorted(np.asarray(self.breaks, np.int64), n, side="left")]
+        return self.t0 + offset + self.b * (n - self.f0)
 
     def ppm(self, rate):
         """How fast the audio clock runs against the time column, in ppm (positive: more frames per second)."""
@@ -361,52 +383,73 @@ class Envelope:
 
 def envelope(f, t, rate, window_s=ENVELOPE_WINDOW_S, breaks=()):
     """Least squares through each `window_s` window's earliest read (earliest against the nominal rate). `breaks`:
-    frame counts where audio was lost (loss_steps): the line keeps one slope but each stretch between breaks gets its
-    own offset, so a step can't tilt it; `a` is the first stretch's (the one frame 0 is in)."""
+    frame counts after which audio was lost (loss_steps): the line keeps one slope, each stretch between breaks gets
+    its own offset (a window a break falls in gives each side its own earliest read), so a step can't tilt it."""
     x, y = (f - f[0]).astype(float), (t - t[0]).astype(float)  # exact: well under 2**53
     r = y - x * (1e9 / rate)
-    win = (x // (window_s * rate)).astype(np.int64)
-    starts = np.flatnonzero(np.r_[True, win[1:] != win[:-1]])
+    n_parts = len(breaks) + 1
+    part = np.searchsorted(np.asarray(breaks, np.int64), f, side="left")  # each read's stretch
+    key = (x // (window_s * rate)).astype(np.int64) * n_parts + part
+    starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
     idx = np.array([s + int(np.argmin(r[s:e])) for s, e in zip(starts, np.r_[starts[1:], len(r)])])
-    part = np.searchsorted(np.asarray(breaks, float) - f[0], x[idx], side="right")
-    if len(idx) > part.max() + 1:
-        design = np.zeros((len(idx), part.max() + 2))
-        design[:, 0], design[np.arange(len(idx)), part + 1] = x[idx], 1
-        b, a = np.linalg.lstsq(design, y[idx], rcond=None)[0][:2]
-    else:  # under two windows a stretch: the nominal rate, moved down to the earliest read
-        b, a = 1e9 / rate, r.min()
-    return Envelope(int(t[0]), int(f[0]), float(a), float(b))
+    if len(idx) > n_parts:
+        design = np.zeros((len(idx), n_parts + 1))
+        design[:, 0], design[np.arange(len(idx)), part[idx] + 1] = x[idx], 1
+        b, *offsets = np.linalg.lstsq(design, y[idx], rcond=None)[0]
+    else:  # under two windows: the nominal rate, through each stretch's earliest read
+        b, offsets = 1e9 / rate, [r[part == k].min() if (part == k).any() else 0.0 for k in range(n_parts)]
+    return Envelope(int(t[0]), int(f[0]), float(offsets[0]), float(b), tuple(int(k) for k in breaks),
+                    tuple(float(o) for o in offsets[1:]))
 
 
-def _flagged(s, r, side_s, edge_s, threshold_ns):
-    """Each stretch of whole seconds (from `edge_s` in to `edge_s` before the end) where the median residual over the
-    `side_s` seconds after differs from the `side_s` seconds before by `threshold_ns` or more: (middle, difference)."""
-    marks = np.arange(s[0] + edge_s, s[-1] - edge_s, 1.0)
+def _median_steps(s, r, marks, side_s):
+    """At each mark: the median residual over the `side_s` seconds after it minus the `side_s` seconds before."""
     i, lo, hi = (np.searchsorted(s, m) for m in (marks, marks - side_s, marks + side_s))
-    d = np.array([np.median(r[b:c]) - np.median(r[a:b]) for a, b, c in zip(lo, i, hi)])
-    big = np.r_[False, np.abs(d) >= threshold_ns, False]
-    edges = np.flatnonzero(np.diff(big.astype(np.int8)))
-    out = []
-    for k, j in zip(edges[::2], edges[1::2]):  # marks k..j-1; a step sits mid-plateau (it spans +/- side_s / 2)
-        m = (k + j - 1) // 2
-        out.append((float(marks[m]), float(d[m])))
-    return out
+    return np.array([np.median(r[b:c]) - np.median(r[a:b]) for a, b, c in zip(lo, i, hi)])
 
 
-def loss_steps(f, t, rate, side_s=STEP_SIDE_S, edge_s=STEP_EDGE_S, threshold_ns=STEP_NS):
+def _change_point(s, r, mark, side_s, edge_s):
+    """The read where a step near `mark` starts: split the reads within side_s / 2 of it at the midpoint between the
+    median levels either side, and pick the place that sorts the most reads onto their own side (a count, so a few
+    very late reads in a stall can't pull it)."""
+    lo, mid, hi = np.searchsorted(s, [mark - side_s, mark, mark + side_s])
+    up = np.median(r[mid:hi]) > np.median(r[lo:mid])
+    a, b = np.searchsorted(s, [max(mark - side_s / 2, s[0] + edge_s / 2), min(mark + side_s / 2, s[-1] - edge_s / 2)])
+    z = np.where((r[a:b] > (np.median(r[mid:hi]) + np.median(r[lo:mid])) / 2) == up, 1, -1)
+    c = np.cumsum(z)  # a step at read a+j+1 scores c[-1] - 2 c[j]: the higher the better
+    return a + int(np.argmin(c[:-1])) + 1 if len(z) > 1 else mid
+
+
+def loss_steps(f, t, rate, side_s=STEP_SIDE_S, edge_s=STEP_EDGE_S, threshold_ns=STEP_NS, max_steps=100):
     """Lost audio: permanent steps of the read times against the frame count. A dropped 10 ms packet is a ~10 ms step
     that never comes back, while a burst of late reads (load) recovers, so this compares medians over 30 s either
-    side (not 2 s windows: a false step under load in the research). The line is refitted with a break at each step
-    found until the steps stop changing, so a step can't tilt it into false ones near the ends.
-    Returns ([(seconds of audio since the first chunk, step ns)], the envelope line)."""
-    s, steps = (f - f[0]) / rate, []
-    for _ in range(4):
-        line = envelope(f, t, rate, breaks=[f[0] + round(a * rate) for a, _ in steps])
-        found = _flagged(s, (t - line.at(f)).astype(float), side_s, edge_s, threshold_ns)
-        if [round(a) for a, _ in found] == [round(a) for a, _ in steps]:
+    side of each whole second from `edge_s` in to `edge_s` before the end (not 2 s windows: a false step under load
+    in the research). The residual is taken against the nominal rate: the audio clock and QPC agree to a few ppm,
+    under 0.2 ms over 30 s, while a fitted slope tilts toward a step and hides it in a short segment. The biggest
+    difference is taken first, located to the read, sized by the medians either side and removed, and the search
+    repeats until none reaches `threshold_ns`, so losses closer than 30 s still come out as separate steps.
+    Returns ([(seconds of audio since the first chunk, step ns)], the envelope with a break at each step)."""
+    s = (f - f[0]) / rate
+    r = (t - t[0]).astype(float) - (f - f[0]) * (1e9 / rate)
+    marks = np.arange(s[0] + edge_s, s[-1] - edge_s, 1.0)
+    d, found = _median_steps(s, r, marks, side_s), []
+    while len(d) and len(found) < max_steps:
+        k = int(np.argmax(np.abs(d)))
+        if abs(d[k]) < threshold_ns:
             break
-        steps = found
-    return found, line
+        i = max(1, _change_point(s, r, marks[k], side_s, edge_s))
+        lo, hi = np.searchsorted(s, [s[i] - side_s, s[i] + side_s])
+        size = float(np.median(r[i:hi]) - np.median(r[lo:i]))
+        if abs(size) < threshold_ns / 2:  # no clean step there after all: drop the mark so the search moves on
+            d[k] = 0.0
+            continue
+        found.append((i, size))
+        r[i:] -= size
+        near = np.abs(marks - s[i]) <= 2 * side_s
+        d[near] = _median_steps(s, r, marks[near], side_s)
+    found.sort()
+    line = envelope(f, t, rate, breaks=[int(f[i - 1]) for i, _ in found])
+    return [(float(s[i]), size) for i, size in found], line
 
 
 def silent_runs(wav_path, min_s=STALL_S, max_abs=DITHER_LSB, block_frames=1 << 20):
@@ -483,20 +526,30 @@ def check(wav_path, video_seconds=None):
     """Gate 1's audio checks and Gate R's recorder checks on a recording and all its segments, plus Gate R's clock
     checks (clock.report) when NIST sample files sit next to it."""
     wav_path = Path(wav_path)
-    segs, per = segments_of(wav_path), []
+    segs, per, empty = segments_of(wav_path), [], []
     for seg in segs:
         with wave.open(str(seg)) as w:
-            rate = w.getframerate()
+            rate, seconds = w.getframerate(), w.getnframes() / w.getframerate()
         log = _clock_log(seg.with_suffix(".clock.csv"))
+        if log.shape[0] < 2 or log.shape[1] < 2:  # a reopen that read nothing (or one chunk): no audio to check
+            empty.append(seg.name)
+            continue
         f, t = _elapsed(log)
         steps, line = loss_steps(f, t, rate)
         db, peak = levels(seg)  # one pass over the file for every level-based check
-        loud = np.flatnonzero(db > SILENCE_DBFS)
-        span = (loud[0] * WINDOW_S, (loud[-1] + 1) * WINDOW_S) if len(loud) else None
-        per.append(dict(seg=seg, rate=rate, f=f, t=t, line=line, loud=loud, peak=peak,
-                        drift=(f - f[0]) / rate - (t - t[0]) / 1e9, steps=steps,
-                        stalls=[z for z in silent_runs(seg) if span and span[0] <= z[0] and z[0] + z[1] <= span[1]],
-                        wall_step=_wall_step(log)))
+        per.append(dict(seg=seg, rate=rate, seconds=seconds, f=f, t=t, line=line, peak=peak, steps=steps,
+                        loud=np.flatnonzero(db > SILENCE_DBFS), drift=(f - f[0]) / rate - (t - t[0]) / 1e9,
+                        runs=silent_runs(seg), wall_step=_wall_step(log)))
+    if not per:
+        return {"segments": len(segs), "empty_segments": empty, "problem": "no segment holds any audio"}
+    # stalls: digital silence wholly between the recording's first and last speech, across segments, so silence on
+    # either side of a device error counts too
+    spoke = [len(p["loud"]) > 0 for p in per]
+    for k, p in enumerate(per):
+        start = 0.0 if any(spoke[:k]) else (p["loud"][0] * WINDOW_S if spoke[k] else None)
+        end = p["seconds"] if any(spoke[k + 1:]) else ((p["loud"][-1] + 1) * WINDOW_S if spoke[k] else None)
+        p["stalls"] = [z for z in p["runs"] if start is not None and end is not None
+                       and start <= z[0] and z[0] + z[1] <= end]
     drift = np.concatenate([p["drift"] for p in per])
     first = per[0]
     result = {"max_abs_drift_s": float(np.abs(drift).max()), "drift_ok": bool(np.abs(drift).max() <= MAX_DRIFT_S),
@@ -511,10 +564,11 @@ def check(wav_path, video_seconds=None):
               "stalls_ok": not any(p["stalls"] for p in per),
               "stalls": [{"segment": p["seg"].name, "at_s": round(a, 2), "length_s": round(n, 2)}
                          for p in per for a, n in p["stalls"]],
-              "segments": len(segs),  # the rate means little over under a minute (two 10 s windows)
+              "segments": len(segs), "empty_segments": empty,
+              # the rate means little over under a minute (two 10 s windows)
               "audio_vs_clock_ppm": round(first["line"].ppm(first["rate"]), 2)
               if (first["f"][-1] - first["f"][0]) >= 60 * first["rate"] else None}
-    if len(segs) > 1:  # audio missing between segments: the next one's first frame minus the last one's end
+    if len(per) > 1:  # audio missing between segments: the next one's first frame minus the last one's end
         result["segment_gaps_s"] = [round((float(b["line"].at(0)) - float(a["line"].at(a["f"][-1]))) / 1e9, 3)
                                     for a, b in zip(per, per[1:])]
     if video_seconds is not None:
@@ -532,18 +586,22 @@ def check(wav_path, video_seconds=None):
 
 def log_capture(date, out, segments, partial=False):
     """MANIFEST entries for a raw capture: every segment's WAV (seconds) and clock log (rows), plus the events and
-    during-sample files and the NIST server file (sha256, bytes)."""
+    during-sample files and the NIST server file (sha256, bytes). An entry already there is never rewritten: a raw
+    file doesn't change, and a failed rerun must not relabel a good capture."""
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     flag = {"partial": "recording stopped by an error"} if partial else {}
+    manifest = fetch.raw_dir(date) / "MANIFEST.json"
+    have = json.loads(manifest.read_text()) if manifest.exists() else {}
     for wav, log, device in segments:
         with wave.open(str(wav)) as w:
             seconds = round(w.getnframes() / w.getframerate(), 3)
         with open(log) as f:
             rows = sum(1 for _ in f) - 1
         for path, extra in ((wav, {"seconds": seconds}), (log, {"rows": rows})):
-            fetch.record(date, path.name, sha256=fetch.sha256(path), bytes=path.stat().st_size,
-                         source=f"WASAPI loopback of the federalreserve.gov player ({device})",
-                         fetched_utc=now, **extra, **flag)
+            if path.name not in have:
+                fetch.record(date, path.name, sha256=fetch.sha256(path), bytes=path.stat().st_size,
+                             source=f"WASAPI loopback of the federalreserve.gov player ({device})",
+                             fetched_utc=now, **extra, **flag)
     out = Path(out)
     clock.log_files(date, [out.with_suffix(".events.csv"), out.with_suffix(".ntp_during.csv"),
                            clock.server_file(out.parent)], "record.py: events and SNTP samples during the recording")
@@ -560,7 +618,10 @@ def main():
     if args.check:
         print(json.dumps(check(args.check, args.video_seconds), indent=2))
         return
+    if not args.out and args.date > clock.today():  # a rehearsal must never write the live day's write-once files
+        sys.exit(f"--date {args.date} is in the future: test recordings use --out")
     out = Path(args.out) if args.out else fetch.raw_dir(args.date) / "audio.wav"
+    refuse_existing(out)  # here, outside the handler below: a rerun must not touch an earlier capture's entries
     try:
         segments = record(out, args.seconds)
     except BaseException:  # log whatever was captured before re-raising, so the write-once files aren't orphaned
@@ -569,6 +630,9 @@ def main():
         if not args.out and segs:
             log_capture(args.date, out, segs, partial=True)
         raise
+    print("stopped: logging and checking the recording (no need to press Ctrl+C again) ...", flush=True)
+    if not segments:
+        sys.exit("nothing was recorded")
     if not args.out:  # log the raw capture before any check, so a failing check can't leave it unrecorded
         log_capture(args.date, out, segments)
     print(json.dumps(check(out, args.video_seconds), indent=2))
