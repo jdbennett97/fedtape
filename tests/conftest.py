@@ -1,5 +1,20 @@
+import pytest
+
 # NiceGUI's headless User fixture (no browser or driver); only tests that ask for `user` use it.
 pytest_plugins = ["nicegui.testing.user_plugin"]
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Gate R's tests never reach the network (NIST has been queried enough during the research): any socket or DNS
+    call fails the test, whichever function makes it (review 2026-10-16: patching clock's helpers missed defaults)."""
+    import socket
+
+    def refuse(*a, **kw):
+        raise AssertionError("a test tried to use the network")
+
+    for name in ("socket", "getaddrinfo", "gethostbyname", "create_connection"):
+        monkeypatch.setattr(socket, name, refuse)
 
 
 def first_token_starts(model, words):

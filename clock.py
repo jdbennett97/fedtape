@@ -19,14 +19,16 @@ gives a (QPC, UTC) pair good to delay/2, and a line through the pairs from befor
 to UTC. The precise wall clock (GetSystemTimePreciseAsFileTime) is logged for reference only.
 
 NIST's rules (tf.nist.gov/tf-cgi/servers.cgi, RFC 4330): never query more than once every 4 s (queries here are at
-least 16 s apart, RFC 4330's 15 s, across every run on this laptop); a stratum-0 reply is a Kiss-o'-Death, and that
-server is not used again that day. time.nist.gov is resolved once a day and its IP saved, with a fallback NIST server
-at another site, so before, during and after share one network path. Tests never touch the network.
+least 16 s apart, RFC 4330's 15 s, across every run on this laptop: a lock file next to STATE takes turns between
+processes); a stratum-0 reply is a Kiss-o'-Death, and that server is not used again for 24 h. time.nist.gov is
+resolved once a day and its IP saved (kept for 24 h, so a session past midnight keeps it), with a fallback NIST
+server at another site, so before, during and after share one network path. Tests never touch the network.
 """
 import argparse
 import csv
 import ctypes
 import json
+import os
 import re
 import socket
 import struct
@@ -34,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date as _date, datetime, timezone
 from pathlib import Path
@@ -54,7 +57,10 @@ EVERY_S = 300  # record.py's samples during a recording
 TIMEOUT_S = 2.0
 FIT_TOL_NS = 50 * 10**6  # Gate R (Decision 2): every sample within 50 ms of the fitted QPC->UTC line
 WINDOWS_TOL_NS = 10**9  # Gate R: the raw Windows offset under 1 s either way
-STATE = config.DERIVED / "nist_state.json"  # the last query time and today's Kiss-o'-Death servers (not raw data)
+STATE = config.DERIVED / "nist_state.json"  # the last query time and recent Kiss-o'-Death servers (not raw data)
+SERVER_TTL_S = 24 * 3600  # a pinned server, and a Kiss-o'-Death mark, last this long
+PACE_LOCK_WAIT_S = 150  # wait this long for another run's turn (its stripchart holds it ~80 s) before going ahead
+PACE_LOCK_STALE_S = 180  # a lock this old was left by a run that died
 W32TM = ["w32tm", "/stripchart", "/computer:time.nist.gov", "/samples:5", "/period:16", "/rdtsc"]  # Decision 2
 KOD = "kiss-o'-death"
 PHASES = ("before", "during", "after")
@@ -165,7 +171,7 @@ def _udp():
     return socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
 
-def query(ip, timeout_s=TIMEOUT_S, make_socket=_udp, wall=None, qpc=time.perf_counter_ns):
+def query(ip, timeout_s=TIMEOUT_S, make_socket=None, wall=None, qpc=time.perf_counter_ns):
     """One SNTP exchange with `ip`, as a row (COLUMNS). A timeout, a bad reply or a Kiss-o'-Death becomes the row's
     error instead of an exception. QPC brackets the wall-clock reads on both legs, so the delay is measured on QPC
     and a wall-clock step mid-query can't corrupt it.
@@ -173,7 +179,7 @@ def query(ip, timeout_s=TIMEOUT_S, make_socket=_udp, wall=None, qpc=time.perf_co
     UTC (T2 + T3) / 2 is the time at QPC (P1 + P4) / 2, within delay / 2."""
     wall = wall or precise_time_ns
     row = dict.fromkeys(COLUMNS, "") | {"server_ip": ip}
-    s = make_socket()
+    s = (make_socket or _udp)()  # looked up at call time, so a test's patch of _udp holds
     try:
         s.settimeout(timeout_s)
         s.connect((ip, 123))  # the OS then drops datagrams from any other address
@@ -213,18 +219,58 @@ def query(ip, timeout_s=TIMEOUT_S, make_socket=_udp, wall=None, qpc=time.perf_co
 
 
 def today():
-    """The laptop's local date: the server file and Kiss-o'-Death marks last one day."""
+    """The laptop's local date: it names a new server file."""
     return _date.today().isoformat()
 
 
+def _now_s():
+    return time.time()
+
+
 def _state(path):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return {}
+    """STATE's contents; {} if it doesn't exist. A read that races another process's write (Windows refuses access
+    to a file being replaced) is retried rather than taken as empty, which would skip the wait."""
+    for attempt in range(20):
+        try:
+            return json.loads(Path(path).read_text())
+        except FileNotFoundError:
+            return {}
+        except (PermissionError, ValueError):
+            time.sleep(0.02)
+    return {}
 
 
 _lock = threading.Lock()  # one query at a time per process (record.py's logger thread and its main thread)
+
+
+@contextmanager
+def _pace_lock(path, wait=time.sleep):
+    """A lock file next to STATE, so runs in other processes take their turn too (wait, query, note the time).
+    A lock older than PACE_LOCK_STALE_S (a run killed while holding it; the longest holder, the stripchart, takes
+    about 80 s) is taken over, and after waiting PACE_LOCK_WAIT_S we go ahead without it rather than miss a sample.
+    Stops early if `wait` reports a stop."""
+    lock = Path(path).with_name(Path(path).name + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    waited, fd = 0.0, None
+    while fd is None:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if _now_s() - lock.stat().st_mtime > PACE_LOCK_STALE_S:
+                    lock.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if waited >= PACE_LOCK_WAIT_S or wait(0.05):
+                break
+            waited += 0.05
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+            lock.unlink(missing_ok=True)
 
 
 def _wait_turn(path, wait, now):
@@ -235,20 +281,24 @@ def _wait_turn(path, wait, now):
 
 
 def _mark(path, now, kod_ip=None, error=""):
-    """Note the time of the query just made, and a Kiss-o'-Death server (not used again today)."""
-    st = _state(path)
-    st["last_query_wall_ns"] = now()
-    if kod_ip:
-        st.setdefault("kod", {})[kod_ip] = {"date": today(), "error": error}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fetch.write_atomic(path, json.dumps(st, indent=2) + "\n")
+    """Note the time of the query just made, and a Kiss-o'-Death server (not used again for SERVER_TTL_S). A failed
+    write is reported, not raised: the exchange already happened, and losing its sample would be worse."""
+    try:
+        st = _state(path)
+        st["last_query_wall_ns"] = now()
+        if kod_ip:
+            st.setdefault("kod", {})[kod_ip] = {"at_s": _now_s(), "error": error}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fetch.write_atomic(path, json.dumps(st, indent=2) + "\n")
+    except OSError as e:
+        print(f"clock: could not note the query in {path}: {e}", file=sys.stderr)
 
 
 def paced_query(ip, wait=time.sleep, state=None, now=time.time_ns, **kw):
-    """query() no sooner than MIN_GAP_S after the last query, remembering a Kiss-o'-Death. `wait(seconds)` sleeps; if
-    it returns True (an Event's wait: stop was asked) the query is skipped and None returned."""
+    """query() no sooner than MIN_GAP_S after the last query from any run, remembering a Kiss-o'-Death. `wait(s)`
+    sleeps; if it returns True (an Event's wait: stop was asked) the query is skipped and None returned."""
     path = Path(state or STATE)
-    with _lock:
+    with _lock, _pace_lock(path, wait):
         if _wait_turn(path, wait, now):
             return None
         row = query(ip, **kw)
@@ -265,10 +315,10 @@ def _site(ip):
     return ip.rsplit(".", 1)[0]  # NIST's sites are on different /24s
 
 
-def pick_servers(resolve=_resolve):
+def pick_servers(resolve=None):
     """time.nist.gov resolved once (its round robin picks one server) and, as the fallback, the first named server
     at another NIST site. Never a server that doesn't serve UTC to the public."""
-    found = []
+    resolve, found = resolve or _resolve, []
     for host in (HOST, *FALLBACK_HOSTS):
         try:
             ip = resolve(host)
@@ -285,13 +335,22 @@ def pick_servers(resolve=_resolve):
 
 
 def server_file(folder):
-    return Path(folder) / f"nist_server_{today()}.json"
+    """The server file in use in `folder`: the newest nist_server_<date>.json resolved under SERVER_TTL_S ago (so a
+    session that runs past midnight keeps its server), else a new one named for today."""
+    folder = Path(folder)
+    for p in sorted(folder.glob("nist_server_*.json"), reverse=True):
+        try:
+            if _now_s() - datetime.fromisoformat(json.loads(p.read_text())["resolved_utc"]).timestamp() < SERVER_TTL_S:
+                return p
+        except (OSError, ValueError, KeyError):
+            continue
+    return folder / f"nist_server_{today()}.json"
 
 
-def servers(folder, resolve=_resolve, state=None):
-    """Today's [primary, fallback] NIST IPs, resolved once a day and kept in `folder` (write-once) so before, during
-    and after use the same server; each network path has its own asymmetry, up to delay/2. Servers that sent a
-    Kiss-o'-Death today are dropped."""
+def servers(folder, resolve=None, state=None):
+    """The [primary, fallback] NIST IPs for `folder`, resolved once a day (server_file, write-once) so before, during
+    and after use the same server; each network path has its own asymmetry, up to delay/2. A server that sent a
+    Kiss-o'-Death in the last SERVER_TTL_S is dropped."""
     path = server_file(folder)
     if not path.exists():
         info = pick_servers(resolve)
@@ -302,7 +361,7 @@ def servers(folder, resolve=_resolve, state=None):
         except FileExistsError:  # another run got there first: use its choice
             pass
     info = json.loads(path.read_text())
-    dead = {ip for ip, k in _state(state or STATE).get("kod", {}).items() if k.get("date") == today()}
+    dead = {ip for ip, k in _state(state or STATE).get("kod", {}).items() if _now_s() - k.get("at_s", 0) < SERVER_TTL_S}
     return [ip for ip in (info["primary"], info["fallback"]) if ip and ip not in dead]
 
 
@@ -379,6 +438,8 @@ class NtpLogger:
         try:
             ips = self._servers(self.folder)
             for ip in ips[:2]:
+                if self._stop.is_set():  # stopped while resolving (DNS has no timeout) or between the two tries
+                    return
                 row = self._query(ip, wait=self._stop.wait)
                 if row is None:  # stopped while waiting its turn
                     return
@@ -540,7 +601,7 @@ def w32tm_stripchart(path, run=subprocess.run, wait=time.sleep, state=None, qpc=
     `w32tm /query /status /verbose` for reference: its Phase Offset is W32Time's own model (a stale sample minus the
     slew already applied), not a measurement. Paced like every other query."""
     wall, path, st = wall or precise_time_ns, Path(path), Path(state or STATE)
-    with _lock:
+    with _lock, _pace_lock(st, wait):
         _wait_turn(st, wait, time.time_ns)
         with open(path, "x", encoding="utf-8") as f:
             f.write(f"# {' '.join(W32TM)}\n# start qpc_ns={qpc()} wall_ns={wall()}\n")
@@ -584,14 +645,18 @@ def _describe(row):
     return f"offset {_ms(off):+.1f} ms (laptop {'behind' if off > 0 else 'ahead'}) +/- {_ms(row['delay_ns'] / 2):.1f} ms"
 
 
-def run_phase(wav, phase, n=BURST_N, w32tm=False):
-    """A before or after burst written to <stem>.ntp_<phase>.csv (and the stripchart, if asked); the paths written."""
-    wav = Path(wav)
+def run_phase(wav, phase, n=BURST_N, w32tm=False, written=None):
+    """A before or after burst written to <stem>.ntp_<phase>.csv (and the stripchart, if asked). Each file goes into
+    `written` as soon as it exists, so an interrupted run's files can still be logged; returns `written`."""
+    wav, written = Path(wav), [] if written is None else written
     wav.parent.mkdir(parents=True, exist_ok=True)
     ips = servers(wav.parent)
+    written.append(server_file(wav.parent))
     print(f"{phase}: NIST {', '.join(ips) or '(none usable today)'}; offset = NIST - laptop (+ = laptop behind)")
     path = next_free(wav.with_suffix(f".ntp_{phase}.csv"))
+    print(f"  -> {path}")
     f, w = _open_rows(path)
+    written.append(path)
     rows = []
     with f:
         for row in burst(ips, n, phase):
@@ -601,30 +666,36 @@ def run_phase(wav, phase, n=BURST_N, w32tm=False):
             print(f"  {row['server_ip']}: {row['error'] or _describe(row)}", flush=True)
     b = best(rows)
     print(f"  best: {_describe(b)}" if b else "  no ok sample")
-    written = [path, server_file(wav.parent)]
     if w32tm:
-        print("w32tm stripchart (5 samples, 16 s apart)...", flush=True)
-        p = w32tm_stripchart(next_free(wav.with_suffix(f".w32tm_{phase}.txt")))
-        print(f"  {summarize_stripchart(p.read_text(encoding='utf-8', errors='replace'))}")
+        p = next_free(wav.with_suffix(f".w32tm_{phase}.txt"))
+        print(f"w32tm stripchart (5 samples, 16 s apart) -> {p}", flush=True)
         written.append(p)
+        w32tm_stripchart(p)
+        print(f"  {summarize_stripchart(p.read_text(encoding='utf-8', errors='replace'))}")
     return written
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("phase", choices=["before", "after", "report"])
-    ap.add_argument("--date", default=config.DATE, help="live: files go to data/raw/<date>/ next to audio.wav")
-    ap.add_argument("--out", help="the test recording's WAV path; clock files go next to it (not in MANIFEST.json)")
+    where = ap.add_mutually_exclusive_group(required=True)  # no default: a bare run once wrote into Sep 16's folder
+    where.add_argument("--date", help="live: files go to data/raw/<date>/ next to audio.wav, logged in MANIFEST.json")
+    where.add_argument("--out", help="the test recording's WAV path; clock files go next to it (not in MANIFEST.json)")
     ap.add_argument("--w32tm", action="store_true", help="also run and save the w32tm stripchart cross-check")
     ap.add_argument("-n", type=int, default=BURST_N, help="queries in the burst (default %(default)s)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if args.date and args.phase != "report" and args.date != today():
+        ap.error(f"--date {args.date} isn't today ({today()}): live clock samples are taken on the day; tests use --out")
     wav = Path(args.out) if args.out else fetch.raw_dir(args.date) / "audio.wav"
     if args.phase == "report":
         print(json.dumps(report(wav), indent=2))
         return
-    written = run_phase(wav, args.phase, args.n, args.w32tm)
-    if not args.out:
-        log_files(args.date, written, "SNTP to NIST from clock.py (offset = NIST - laptop; QPC = perf_counter_ns)")
+    written = []
+    try:
+        run_phase(wav, args.phase, args.n, args.w32tm, written)
+    finally:  # even when stopped or failed partway, every raw file written is logged once
+        if args.date:
+            log_files(args.date, written, "SNTP to NIST from clock.py (offset = NIST - laptop; QPC = perf_counter_ns)")
 
 
 if __name__ == "__main__":

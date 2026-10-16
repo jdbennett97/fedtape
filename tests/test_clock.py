@@ -16,15 +16,18 @@ Q0 = 123_456_789_012_345  # QPC ns at UTC0 (about 34 h of uptime)
 
 
 @pytest.fixture(autouse=True)
-def offline(tmp_path, monkeypatch):
-    """No test may reach the network or the real pacing state."""
-    def no_network(*a, **kw):
-        raise AssertionError("a test tried to use the network")
-
-    monkeypatch.setattr(clock, "_udp", no_network)
-    monkeypatch.setattr(clock, "_resolve", no_network)
+def offline(tmp_path, monkeypatch, no_network):
+    """No test may reach the network (conftest's no_network: any socket or DNS call fails) or the real pacing state."""
     monkeypatch.setattr(clock, "STATE", tmp_path / "nist_state.json")
     monkeypatch.setattr(clock, "today", lambda: "2026-10-16")
+
+
+def test_the_network_guard_holds_for_default_arguments(tmp_path):
+    """Review 2026-10-16 (clock-spec-1): defaults bound at import time slipped past a patch of clock's helpers."""
+    with pytest.raises(AssertionError, match="network"):
+        clock.query("1.2.3.4")
+    with pytest.raises(AssertionError, match="network"):
+        clock.servers(tmp_path)
 
 
 class Sim:
@@ -77,7 +80,10 @@ class FakeSocket:
             "timeout": [],
             "stale": [(reply(pkt, t2 - 5 * 10**9, t3 - 5 * 10**9, origin=b"\1" * 8), ip), (good, ip)],  # earlier
             "elsewhere": [(good, ("10.0.0.1", 123))],
-            "kod": [(reply(pkt, 0, 0, stratum=0, refid=b"RATE"), ip)],
+            # ntpd's Kiss-o'-Death: LI 3 (not synchronized), stratum 0, refid RATE, every timestamp our T1
+            "kod": [(reply(pkt, t1 := clock.ntp_to_unix_ns(struct.unpack("!Q", pkt[40:48])[0]), t1, li=3, stratum=0,
+                           refid=b"RATE"), ip)],
+            "spoofed_kod": [(reply(pkt, t2, t3, stratum=0, refid=b"DENY", origin=b"\2" * 8), ip)],
             "mode3": [(reply(pkt, t2, t3, mode=3), ip)],
             "li3": [(reply(pkt, t2, t3, li=3), ip)],
             "stratum16": [(reply(pkt, t2, t3, stratum=16), ip)],
@@ -160,6 +166,7 @@ def test_asymmetric_path_error_is_within_half_the_delay():
     ("short", "BadReply: 47-byte reply"),
     ("backwards", "BadReply: transmit time before receive time"),
     ("elsewhere", "timeout after 2 s"),  # a datagram from another address is ignored
+    ("spoofed_kod", "timeout after 2 s"),  # a Kiss-o'-Death that doesn't echo our time is ignored, not obeyed
 ])
 def test_bad_replies_become_row_errors(kind, error):
     sim = Sim()
@@ -225,6 +232,60 @@ def test_queries_are_never_closer_than_16_s(tmp_path):
     assert len(pace.waits) == 2  # 16 s later: no wait
 
 
+def test_runs_in_other_processes_take_turns_through_a_lock_file(tmp_path, monkeypatch):
+    """Review 2026-10-16 (clock-spec-2): the in-process lock let two runs query within milliseconds."""
+    sim, lock = Sim(), clock.STATE.with_name(clock.STATE.name + ".lock")
+    lock.write_text("")  # another run holds its turn
+    waits = []
+
+    def wait(s):  # the other run lets go after its third poll
+        waits.append(s)
+        if len(waits) == 3:
+            lock.unlink()
+        return False
+
+    r = clock.paced_query("1.2.3.4", make_socket=sim.socket, wall=sim.wall, qpc=sim.qpc, wait=wait)
+    assert r["error"] == "" and waits == [0.05, 0.05, 0.05] and not lock.exists()  # released after the query
+    lock.write_text("")
+    old = time.time() - clock.PACE_LOCK_STALE_S - 1
+    import os
+
+    os.utime(lock, (old, old))  # left by a run that died
+    waits.clear()
+    clock.paced_query("1.2.3.4", make_socket=sim.socket, wall=sim.wall, qpc=sim.qpc, now=lambda: 10**19, wait=wait)
+    assert waits == [] and not lock.exists()
+    lock.write_text("")  # held for good: after PACE_LOCK_WAIT_S, go ahead rather than miss the sample
+    monkeypatch.setattr(clock, "PACE_LOCK_WAIT_S", 0.2)
+    assert clock.paced_query("1.2.3.4", make_socket=sim.socket, wall=sim.wall, qpc=sim.qpc, now=lambda: 10**19,
+                             wait=lambda s: waits.append(s))["error"] == ""
+    assert waits == [0.05] * 4 + [16] and lock.exists()  # still paced; the other run's lock is left alone
+
+
+def test_a_racing_state_read_is_retried_and_a_failed_write_keeps_the_sample(tmp_path, monkeypatch):
+    """Review 2026-10-16 (clock-spec-2, -3): a read that raced a write came back empty (skipping the wait), and a
+    failed write threw a completed exchange away."""
+    clock._mark(clock.STATE, lambda: 123)
+    real, fails = type(clock.STATE).read_text, [2]
+
+    def flaky(self, *a, **kw):
+        if self == clock.STATE and fails[0]:
+            fails[0] -= 1
+            raise PermissionError("being replaced")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(type(clock.STATE), "read_text", flaky)
+    assert clock._state(clock.STATE) == {"last_query_wall_ns": 123}
+
+    def denied(path, text):
+        raise PermissionError("Access is denied")
+
+    monkeypatch.setattr(clock.fetch, "write_atomic", denied)
+    sim = Sim()
+    r = clock.paced_query("1.2.3.4", make_socket=sim.socket, wall=sim.wall, qpc=sim.qpc, now=lambda: 10**18,
+                          wait=lambda s: False)
+    assert r["error"] == "" and r["offset_nist_minus_laptop_ns"] == 800 * MS
+
+
 def test_a_stop_while_waiting_skips_the_query(tmp_path):
     sim, pace = Sim(), Pace()
     clock.paced_query("1.2.3.4", make_socket=sim.socket, wall=sim.wall, qpc=sim.qpc, now=pace.now, wait=pace.wait)
@@ -272,7 +333,7 @@ def test_server_choice_skips_ut1_and_same_site_servers(tmp_path):
         clock.pick_servers(resolver({})[0])
 
 
-def test_a_kiss_of_death_server_is_dropped_for_the_rest_of_the_day(tmp_path, monkeypatch):
+def test_a_kiss_of_death_server_is_dropped_for_24_hours(tmp_path, monkeypatch):
     clock.servers(tmp_path, resolver(NIST)[0])
     sim, pace = Sim(), Pace()
     sim.replies = ["kod"]
@@ -280,9 +341,28 @@ def test_a_kiss_of_death_server_is_dropped_for_the_rest_of_the_day(tmp_path, mon
                           wait=pace.wait)
     assert r["error"] == "kiss-o'-death RATE"
     assert clock.servers(tmp_path) == ["129.6.15.28"]
+    real = time.time()
+    monkeypatch.setattr(clock, "_now_s", lambda: real + 23 * 3600)
+    monkeypatch.setattr(clock, "today", lambda: "2026-10-17")  # past midnight, but under 24 h: still dropped
+    assert clock.servers(tmp_path) == ["129.6.15.28"]
+    monkeypatch.setattr(clock, "_now_s", lambda: real + 25 * 3600)
+    assert clock.servers(tmp_path, resolver(NIST)[0]) == ["132.163.97.1", "129.6.15.28"]
+
+
+def test_a_session_past_midnight_keeps_its_server(tmp_path, monkeypatch):
+    """Review 2026-10-16 (clock-spec-7): pinning by the calendar date resolved time.nist.gov again at midnight."""
+    resolve, calls = resolver(NIST)
+    clock.servers(tmp_path, resolve)
+    n = len(calls)
+    real = time.time()
     monkeypatch.setattr(clock, "today", lambda: "2026-10-17")
-    clock.servers(tmp_path, resolver(NIST)[0])
-    assert clock.servers(tmp_path) == ["132.163.97.1", "129.6.15.28"]  # a new day
+    monkeypatch.setattr(clock, "_now_s", lambda: real + 3 * 3600)
+    assert clock.servers(tmp_path, resolve) == ["132.163.97.1", "129.6.15.28"] and len(calls) == n
+    assert clock.server_file(tmp_path).name == "nist_server_2026-10-16.json"
+    monkeypatch.setattr(clock, "_now_s", lambda: real + 25 * 3600)  # a day later: resolved afresh
+    assert clock.server_file(tmp_path).name == "nist_server_2026-10-17.json"
+    clock.servers(tmp_path, resolve)
+    assert len(calls) > n
 
 
 def burst(sim, ips, n=4):
@@ -479,26 +559,47 @@ def test_logger_turns_server_lookup_failures_into_rows_and_stops_at_once(tmp_pat
         time.sleep(0.01)
     log.stop()
     assert log.rows[0]["error"] == "OSError: no NIST server could be resolved"
+    asked = []  # outcomes are recorded here and checked in the test's thread (review 2026-10-16, clock-spec-8:
+    # pytest.fail inside the logger's thread can't fail the test)
     empty = clock.NtpLogger(tmp_path / "c.ntp_during.csv", tmp_path, every_s=0.01, servers_fn=lambda f: [],
-                            query_fn=lambda ip, wait: pytest.fail("no server to ask")).start()
+                            query_fn=lambda ip, wait: asked.append(ip)).start()
     deadline = time.monotonic() + 5
     while not empty.rows and time.monotonic() < deadline:
         time.sleep(0.01)
     empty.stop()
-    assert empty.rows[0]["error"] == "no usable NIST server today"
+    assert empty.rows[0]["error"] == "no usable NIST server today" and asked == []
 
-    started = threading.Event()
+    started, cut_short = threading.Event(), []
 
     def waiting_query(ip, wait):  # a pass waiting its turn (16 s) must not hold up stop()
         started.set()
-        return None if wait(16) else pytest.fail("the wait should have been cut short")
+        cut_short.append(wait(16))
+        return None
 
     slow = clock.NtpLogger(tmp_path / "d.ntp_during.csv", tmp_path, every_s=0.01, servers_fn=lambda f: ["p"],
                            query_fn=waiting_query).start()
     assert started.wait(5)
     t = time.monotonic()
     slow.stop()
-    assert time.monotonic() - t < 1 and not slow._thread.is_alive() and slow.rows == []
+    assert time.monotonic() - t < 1 and not slow._thread.is_alive() and slow.rows == [] and cut_short == [True]
+
+
+def test_a_logger_stopped_while_resolving_sends_nothing(tmp_path):
+    """Review 2026-10-16 (clock-spec-5): DNS has no timeout; a pass that outlived stop() still queried NIST."""
+    resolving, asked = threading.Event(), []
+    log = None
+
+    def slow_servers(folder):
+        resolving.set()
+        log._stop.wait(5)  # DNS that answers only after the recording has stopped
+        return ["p", "f"]
+
+    log = clock.NtpLogger(tmp_path / "s.ntp_during.csv", tmp_path, every_s=0.01, servers_fn=slow_servers,
+                          query_fn=lambda ip, wait: asked.append(ip))
+    log.start()
+    assert resolving.wait(5)
+    log.stop()
+    assert asked == [] and not log._thread.is_alive()
 
 
 def test_logger_refuses_an_existing_file(tmp_path):
@@ -530,10 +631,10 @@ STRIPCHART = """Tracking time.nist.gov [132.163.96.4:123].
 Collecting 5 samples.
 The current time is 10/16/2026 1:21:49 PM.
 RdtscStart, RdtscEnd, FileTime, RoundtripDelay, NtpOffset
-106651523960730, 106654608470762, 134366557091918772, +00.0713809s, +00.6436085s
+106651523960730, 106654608470762, 134366557091918772, +00.0713809, +00.6436085
 106651523960731, 106654608470763, 134366557251918772, +00.0602000s, -00.0123000s
 106651523960732, 106654608470764, 134366557411918772, error: 0x800705B4
-"""
+"""  # the first row as w32tm printed it here on 2026-10-16 (no 's'); the second with one, as /dataonly prints
 
 
 def test_stripchart_output_is_parsed_with_our_sign():
@@ -584,6 +685,50 @@ def test_report_reads_every_file_next_to_the_recording(tmp_path):
                                                                     "after": [4, 4]}
     assert r["files"] == ["rehearsal.ntp_after.csv", "rehearsal.ntp_before.csv", "rehearsal.ntp_during.csv"]
     assert r["w32tm"]["rehearsal.w32tm_before.txt"]["offsets_ms"] == [643.609, -12.3]
+
+
+def test_the_cli_needs_a_place_and_takes_live_samples_on_the_day_only(tmp_path, monkeypatch, capsys):
+    """Review 2026-10-16 (clock-spec-10): a bare run wrote into Sep 16's raw folder and MANIFEST."""
+    for argv in (["before"], ["before", "--date", "2026-10-28", "--out", "x.wav"],
+                 ["before", "--date", "2026-10-28"]):  # no place; both; not today (today is 2026-10-16 here)
+        with pytest.raises(SystemExit):
+            clock.main(argv)
+    monkeypatch.setattr(fetch, "RAW", tmp_path)
+    clock.main(["report", "--date", "2026-10-28"])  # a report reads, any day
+    assert '"fit_ok": false' in capsys.readouterr().out
+
+
+def test_an_interrupted_run_still_logs_what_it_wrote(tmp_path, monkeypatch):
+    """Review 2026-10-16 (clock-spec-6): a Ctrl+C mid-burst left a raw file MANIFEST never got."""
+    monkeypatch.setattr(fetch, "RAW", tmp_path)
+
+    def interrupted(wav, phase, n, w32tm, written):
+        p = clock.next_free(wav.with_suffix(f".ntp_{phase}.csv"))
+        p.write_text("phase\n")
+        written.append(p)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(clock, "run_phase", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        clock.main(["before", "--date", "2026-10-16"])
+    assert "audio.ntp_before.csv" in json.loads((tmp_path / "2026-10-16" / "MANIFEST.json").read_text())
+
+
+def test_run_phase_lists_each_file_as_soon_as_it_exists(tmp_path, monkeypatch):
+    sim = Sim()
+
+    def one_then_ctrl_c(ips, n, phase):
+        yield clock.paced_query(ips[0], make_socket=sim.socket, wall=sim.wall, qpc=sim.qpc, wait=lambda s: False,
+                                now=lambda: 10**19) | {"phase": phase}
+        raise KeyboardInterrupt
+
+    clock.servers(tmp_path, resolver(NIST)[0])
+    monkeypatch.setattr(clock, "burst", one_then_ctrl_c)
+    written = []
+    with pytest.raises(KeyboardInterrupt):
+        clock.run_phase(tmp_path / "r.wav", "before", written=written)
+    assert [p.name for p in written] == ["nist_server_2026-10-16.json", "r.ntp_before.csv"]
+    assert len(clock.read_rows(tmp_path / "r.ntp_before.csv")) == 1  # the row before the Ctrl+C was kept
 
 
 def test_next_free_never_reuses_a_name(tmp_path):
