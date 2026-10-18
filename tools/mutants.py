@@ -739,6 +739,10 @@ MUTANTS = [
      '    written.append(path)\n',
      '    None\n',
      "the burst's own file isn't counted as written"),
+    ('C75', 'clock.py',
+     '"server": host and (host.group(1) or host.group(2)),',
+     '"server": host and host.group(2),',
+     "a stripchart over IPv6 doesn't name its server (the rehearsal's case)"),
 
     # Gate R (2026-10-16): record.py, R = the recorder loop, segments, the QPC envelope, lost audio and stalls
     ('S04', 'record.py',

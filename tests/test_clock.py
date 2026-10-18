@@ -646,6 +646,13 @@ def test_stripchart_output_is_parsed_with_our_sign():
                  "errors": ["0x800705B4"]}
 
 
+def test_a_stripchart_over_ipv6_names_its_server():
+    """The rehearsal's (2026-10-18): w32tm reached time.nist.gov over IPv6, and the summary said server None."""
+    text = STRIPCHART.replace("[132.163.96.4:123]", "[[2610:20:6f15:15::26]:123]")
+    assert clock.summarize_stripchart(text)["server"] == "2610:20:6f15:15::26"
+    assert clock.summarize_stripchart(STRIPCHART)["server"] == "132.163.96.4"
+
+
 def test_w32tm_stripchart_is_saved_paced_and_write_once(tmp_path):
     calls, pace = [], Pace()
 

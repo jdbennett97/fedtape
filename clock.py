@@ -577,7 +577,7 @@ def report(wav, recording=None):
 
 STRIP_ROW = re.compile(r"^\s*\d+,\s*\d+,\s*(\d+),\s*([+-]?\d+\.\d+)s?,\s*([+-]?\d+\.\d+)s?\s*$", re.M)
 STRIP_ERR = re.compile(r"^\s*\d+,\s*\d+,\s*\d+,\s*error:\s*(\S+)", re.M)
-STRIP_HOST = re.compile(r"^Tracking \S+ \[([\d.]+):\d+\]", re.M)
+STRIP_HOST = re.compile(r"^Tracking \S+ \[(?:\[([0-9A-Fa-f:]+)\]|([\d.]+)):\d+\]", re.M)  # [ip:123] or [[ipv6]:123]
 
 
 def parse_stripchart(text):
@@ -591,7 +591,7 @@ def parse_stripchart(text):
 def summarize_stripchart(text):
     samples, errors = parse_stripchart(text)
     host = STRIP_HOST.search(text)
-    return {"server": host and host.group(1), "offsets_ms": [_ms(s["offset_s"] * 1e9) for s in samples],
+    return {"server": host and (host.group(1) or host.group(2)), "offsets_ms": [_ms(s["offset_s"] * 1e9) for s in samples],
             "delays_ms": [_ms(s["delay_s"] * 1e9) for s in samples], "errors": errors}
 
 
