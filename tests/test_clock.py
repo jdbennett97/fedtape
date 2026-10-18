@@ -451,18 +451,31 @@ def test_the_line_need_not_pass_through_its_first_sample():
     assert abs(line.utc_ns(q) - (UTC0 + (q - Q0) + 7 * (q - Q0) // 10**6)) <= 1 and abs(line.alpha + 30 * MS) < 1
 
 
-def test_every_sample_within_50_ms_of_the_line():
+def test_a_sample_may_sit_50_ms_off_or_its_own_error_bar_when_wider():
+    """Decision 10 (user decision 2026-10-18): 50 ms, or half the sample's round trip when that is wider."""
+    assert clock.within(50 * MS, 60 * MS) and clock.within(-50 * MS, 60 * MS)
+    assert not clock.within(50 * MS + 1, 60 * MS) and not clock.within(-50 * MS - 1, 100 * MS)  # 100 ms: still 50
+    assert clock.within(110_600_000, 221_200_000) and not clock.within(110_600_001, 221_200_000)  # the rehearsal's
+    assert clock.tolerance_ns(60 * MS) == 50 * MS and clock.tolerance_ns(221_200_000) == 110_600_000
+
+
+def test_every_sample_within_its_tolerance_of_the_line():
     rows = session()
     assert clock.check(rows)["fit_ok"] is True
-    far = rows_on_line([Q0 + 40 * MIN], delay_ms=10**7)[0]  # a near-zero-weight sample: the line moves < 0.5 ns
-    far["utc_mid_ns"] += 50 * MS
-    r = clock.check(rows + [far])
-    assert r["fit_ok"] is True and r["max_abs_residual_ms"] == 50.0
-    far["utc_mid_ns"] += 1000
-    r = clock.check(rows + [far])
-    assert r["fit_ok"] is False and r["worst_sample"]["phase"] == "during" and r["worst_sample"]["residual_ms"] > 50
-    far["utc_mid_ns"] -= 100 * MS + 2000  # -50.001 ms: the other side
-    assert clock.check(rows + [far])["fit_ok"] is False
+
+    def odd(off_ms, delay_ms):  # one more sample at 40 min, `off_ms` off the line
+        s = rows_on_line([Q0 + 40 * MIN], delay_ms=delay_ms)[0]
+        s["utc_mid_ns"] += off_ms * MS
+        return clock.check(rows + [s])
+
+    r = odd(-80, 221)  # the rehearsal's slow exchange: inside its +/-110.5 ms
+    assert r["fit_ok"] is True and r["max_abs_residual_ms"] > 79 and r["max_abs_residual_precise_ms"] < 1
+    assert [(j["phase"], j["allowed_ms"]) for j in r["judged_by_own_error_bar"]] == [("during", 110.5)]
+    r = odd(-120, 221)  # past even its own error bar
+    assert r["fit_ok"] is False and r["worst_sample"]["allowed_ms"] == 110.5
+    r = odd(55, 60)  # a precise exchange 55 ms off: held to 50 ms
+    assert r["fit_ok"] is False and r["worst_sample"]["allowed_ms"] == 50.0 and r["max_abs_residual_precise_ms"] > 50
+    assert odd(45, 60)["fit_ok"] is True
 
 
 def test_failed_rows_are_reported_but_not_fitted():

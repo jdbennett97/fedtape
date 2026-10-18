@@ -516,10 +516,23 @@ def utc_iso(ns):
     return datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{sub // 10**6:03d}Z"
 
 
+def tolerance_ns(delay_ns):
+    """How far a sample may sit from the line (user decision 2026-10-18, Decision 10): 50 ms, or the sample's own
+    error bar, half its round trip, when that is wider. A slow Wi-Fi exchange (the rehearsal's 221 ms round trip,
+    good to +/-111 ms) can't test 50 ms, so it is judged by what it can measure; every precise one keeps 50 ms."""
+    return max(FIT_TOL_NS, delay_ns / 2)
+
+
+def within(residual_ns, delay_ns):
+    """Is a sample `residual_ns` off the line close enough, given its round trip? (Decision 10.)"""
+    return abs(residual_ns) <= tolerance_ns(delay_ns)
+
+
 def check(rows, recording=None):
-    """Gate R's clock items (Decision 2) over before / during / after rows: every ok sample within 50 ms of the
-    weighted line through them (fit_ok, which also needs at least one ok sample before and one after), and the raw
-    Windows offset under 1 s in every one (windows_offset_ok). `recording`: the (first, last) QPC ns of the audio, to
+    """Gate R's clock items (Decision 2, reworded by Decision 10) over before / during / after rows: every ok sample
+    within tolerance_ns (50 ms, or its own error bar when wider) of the weighted line through them (fit_ok, which
+    also needs at least one ok sample before and one after), and the raw Windows offset under 1 s in every one
+    (windows_offset_ok). `recording`: the (first, last) QPC ns of the audio, to
     check that the before and after samples bracket it, and that an ok sample came every 5 minutes during it
     (during_ok: no stretch of the recording longer than 1.5 x 5 min without one, so one missed pass shows)."""
     good = ok(rows)
@@ -538,11 +551,16 @@ def check(rows, recording=None):
         return out
     line = fit(good)
     res = residuals(good, line)
-    worst = max(range(len(res)), key=lambda i: abs(res[i]))
-    out.update(fit_ok=max(map(abs, res)) <= FIT_TOL_NS, rate_ppm=round(line.rate_ppm, 3),
-               max_abs_residual_ms=_ms(abs(res[worst])),
+    tol = [tolerance_ns(r["delay_ns"]) for r in good]
+    worst = max(range(len(res)), key=lambda i: abs(res[i]) / tol[i])  # the closest to (or furthest past) its limit
+    precise = [abs(x) for x, t in zip(res, tol) if t == FIT_TOL_NS]
+    out.update(fit_ok=all(within(x, r["delay_ns"]) for x, r in zip(res, good)), rate_ppm=round(line.rate_ppm, 3),
+               max_abs_residual_ms=_ms(max(map(abs, res))),
+               max_abs_residual_precise_ms=_ms(max(precise)) if precise else None,  # samples held to 50 ms
                worst_sample={"phase": good[worst]["phase"], "residual_ms": _ms(res[worst]),
-                             "half_delay_ms": _ms(good[worst]["delay_ns"] / 2)},
+                             "allowed_ms": _ms(tol[worst]), "half_delay_ms": _ms(good[worst]["delay_ns"] / 2)},
+               judged_by_own_error_bar=[{"phase": r["phase"], "residual_ms": _ms(x), "allowed_ms": _ms(t)}
+                                        for r, x, t in zip(good, res, tol) if t > FIT_TOL_NS],
                line=asdict(line))  # clock.Line(**line) rebuilds it
     if recording:
         first, last = recording
