@@ -11,7 +11,8 @@ record.py's envelope line gives its time. offset = that time - the chirp's hand-
 in the buffer / rate). Both streams run on one sample clock, so every chirp must sit the same number of frames later
 in the loopback than in the output: a loss or a resample between the first and last chirp would break it. The line
 uses only the reads from the first chirp on, so audio lost before it can't move the result (it is reported as
-lead_in_shift_ms). The result must come from the final setup's device, the Realtek speakers (checklist A4).
+lead_in_shift_ms). The result must come from the final setup's device: wired headphones in the Realtek jack (user
+decision 2026-10-18; checklist A4).
 
 It is not corrected for: it goes into the live capture's uncertainty as a one-sided term of at most the largest
 offset (Decision 6). A sound can't be heard before it is handed over, so the log is at most this much later than
@@ -36,7 +37,7 @@ CHIRP_S, F0_HZ, F1_HZ, LEVEL_DBFS = 0.003, 1000, 6000, -26
 N_CHIRPS, SPACING_S, LEAD_S, TAIL_S = 20, 0.45, 1.0, 1.0
 SAME_CLOCK_FRAMES = 0.5  # every chirp the same number of frames later in the loopback, to half a frame
 MIN_Z = 8  # a chirp's filter peak must stand this many robust sd above the noise (pure noise peaks at ~5)
-EXPECTED_DEVICE = "Speakers (Realtek(R) Audio) [Loopback]"  # the final setup's output (checklist A4, E2)
+EXPECTED_DEVICE = "Headphones (Realtek(R) Audio) [Loopback]"  # the final setup: wired headphones (2026-10-18)
 
 
 def chirp(rate):

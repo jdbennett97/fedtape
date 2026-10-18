@@ -97,7 +97,7 @@ class SimPA:
 
 
 SPK = {"index": 1, "name": "Speakers", "maxOutputChannels": 2, "defaultSampleRate": 48000.0, "isLoopbackDevice": False}
-LOOP = {"index": 2, "name": "Speakers (Realtek(R) Audio) [Loopback]", "maxInputChannels": 2, "defaultSampleRate": 48000.0,
+LOOP = {"index": 2, "name": ro.EXPECTED_DEVICE, "maxInputChannels": 2, "defaultSampleRate": 48000.0,
         "isLoopbackDevice": True}
 
 
