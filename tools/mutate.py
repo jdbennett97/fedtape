@@ -1,6 +1,6 @@
 """Mutation testing: does each one-line breakage of the code fail a test?
 
-    uv run python tools/mutate.py              # every mutant in tools/mutants.py, 4 at a time (about 6 minutes)
+    uv run python tools/mutate.py              # every mutant in tools/mutants.py, 4 at a time (about 5 minutes)
     uv run python tools/mutate.py A06 N04      # just these
     uv run python tools/mutate.py --jobs 8
 
@@ -38,8 +38,20 @@ def apply(src, old, new):
     return src.replace(old, new), src[:src.index(old)].count("\n") + 1
 
 
+def suites(file=None):
+    """The test files a mutant of `file` runs (TESTS), or for the control (None) every one of them, once each."""
+    return TESTS[file] if file else list(dict.fromkeys(t for ts in TESTS.values() for t in ts))
+
+
+def flat_clashes(files):
+    """Names that two of `files` share: the flat copy below would silently overwrite one with the other."""
+    names = [Path(f).name for f in files]
+    return sorted({f for f in files if names.count(Path(f).name) > 1})
+
+
 def run(mutant, work, files):
-    """Copy `files` into a fresh folder under `work`, apply the mutant (None: the unchanged control), run TESTS."""
+    """Copy `files` into a fresh folder under `work`, apply the mutant (None: the unchanged control), run the suites
+    that use its file."""
     mid, file, old, new, what = mutant or ("control", None, None, None, "no change: must pass")
     d = work / mid
     d.mkdir()
@@ -55,7 +67,7 @@ def run(mutant, work, files):
     t = time.time()
     try:
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-                            "-o", f"pythonpath={d.as_posix()} .", *TESTS], cwd=ROOT, capture_output=True, text=True,
+                            "-o", f"pythonpath={d.as_posix()} .", *suites(file)], cwd=ROOT, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=TIMEOUT_S)
     except subprocess.TimeoutExpired:  # one hung mutant must not take the whole run's results with it
         return {"id": mid, "file": file, "line": line, "what": what, "caught": True,
@@ -76,6 +88,12 @@ def main(argv=None):
         sys.exit(f"no such mutant: {', '.join(sorted(unknown))}")
     todo = [m for m in MUTANTS if not args.ids or m[0] in args.ids]
     files = sorted({m[1] for m in MUTANTS})
+    clash = flat_clashes(files)
+    if clash:
+        sys.exit(f"files share a name, so the flat copy would overwrite one with another: {', '.join(clash)}")
+    untested = sorted(set(files) - set(TESTS))
+    if untested:
+        sys.exit(f"no test files listed in tools/mutants.py's TESTS for: {', '.join(untested)}")
     # Windows can't delete a file a straggling process still holds: leave it in the temp folder rather than lose the run
     with tempfile.TemporaryDirectory(prefix="fedtape-mutate-", ignore_cleanup_errors=True) as tmp:
         work = Path(tmp)

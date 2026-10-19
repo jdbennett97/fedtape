@@ -24,7 +24,19 @@ def test_mutant_ids_and_equivalents():
     ids = [m[0] for m in mutants.MUTANTS]
     assert len(ids) == len(set(ids))
     assert set(mutants.EQUIVALENT) <= set(ids)
-    assert all((ROOT / t).exists() for t in mutants.TESTS)
+    files = {m[1] for m in mutants.MUTANTS}
+    assert set(mutants.TESTS) == files  # every mutated file names its suites, and only those files do
+    assert all((ROOT / t).exists() for ts in mutants.TESTS.values() for t in ts)
+    assert mutate.flat_clashes(sorted(files)) == []
+
+
+def test_the_suites_each_mutant_runs():
+    """Review 2026-10-18: every mutant ran every suite. The control still runs them all, once each."""
+    assert mutate.suites("tap.py") == ["tests/test_tap.py"]
+    assert "tests/test_record.py" in mutate.suites("clock.py")  # record.py runs on clock.py
+    control = mutate.suites()
+    assert len(control) == len(set(control)) and set(control) == {t for ts in mutants.TESTS.values() for t in ts}
+    assert mutate.flat_clashes(["clock.py", "tools/clock.py", "app.py"]) == ["clock.py", "tools/clock.py"]
 
 
 def test_a_mutant_that_hangs_counts_as_caught(tmp_path, monkeypatch):

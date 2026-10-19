@@ -248,10 +248,10 @@ def _pace_lock(path, wait=time.sleep):
     """A lock file next to STATE, so runs in other processes take their turn too (wait, query, note the time).
     A lock older than PACE_LOCK_STALE_S (a run killed while holding it; the longest holder, the stripchart, takes
     about 80 s) is taken over, and after waiting PACE_LOCK_WAIT_S we go ahead without it rather than miss a sample.
-    Stops early if `wait` reports a stop."""
+    Yields True if `wait` reported a stop while waiting: then nothing may be sent (review 2026-10-18)."""
     lock = Path(path).with_name(Path(path).name + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
-    waited, fd = 0.0, None
+    waited, fd, stopped = 0.0, None, False
     while fd is None:
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -262,15 +262,31 @@ def _pace_lock(path, wait=time.sleep):
                     continue
             except OSError:
                 pass
-            if waited >= PACE_LOCK_WAIT_S or wait(0.05):
+            if waited >= PACE_LOCK_WAIT_S:
+                break
+            if wait(0.05):
+                stopped = True
                 break
             waited += 0.05
     try:
-        yield
+        yield stopped
     finally:
         if fd is not None:
             os.close(fd)
             lock.unlink(missing_ok=True)
+
+
+@contextmanager
+def _turn(path, wait=time.sleep, now=time.time_ns):
+    """This laptop's turn to query NIST, for every kind of query (paced_query, the stripchart): one at a time in this
+    process (_lock) and across processes (_pace_lock), then the wait until MIN_GAP_S after the last one. Yields
+    mark(kod_ip=None, error=""), to call once the query has gone out, or None if `wait` reported a stop: then send
+    nothing."""
+    with _lock, _pace_lock(path, wait) as stopped:
+        if stopped or _wait_turn(path, wait, now):
+            yield None
+        else:
+            yield lambda kod_ip=None, error="": _mark(path, now, kod_ip, error)
 
 
 def _wait_turn(path, wait, now):
@@ -297,13 +313,11 @@ def _mark(path, now, kod_ip=None, error=""):
 def paced_query(ip, wait=time.sleep, state=None, now=time.time_ns, **kw):
     """query() no sooner than MIN_GAP_S after the last query from any run, remembering a Kiss-o'-Death. `wait(s)`
     sleeps; if it returns True (an Event's wait: stop was asked) the query is skipped and None returned."""
-    path = Path(state or STATE)
-    with _lock, _pace_lock(path, wait):
-        if _wait_turn(path, wait, now):
+    with _turn(Path(state or STATE), wait, now) as mark:
+        if mark is None:
             return None
         row = query(ip, **kw)
-        kod = row["error"].startswith(KOD)
-        _mark(path, now, ip if kod else None, row["error"])
+        mark(ip if row["error"].startswith(KOD) else None, row["error"])
     return row
 
 
@@ -401,13 +415,21 @@ def _open_rows(path):
 
 
 def read_rows(path):
-    """A sample file's rows, with the ns and header columns as ints."""
+    """A sample file's rows, with the ns and header columns as ints. A row that can't be read (review 2026-10-18: a
+    crash or power cut mid-write leaves a last line cut short, so a field is missing, or extra, or not a number)
+    keeps only its phase and becomes a failed sample with an error, never a real one, and never a crash."""
     with open(path, newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
-    for r in rows:
-        for k in INTS:
-            r[k] = int(r[k]) if r[k] != "" else None
-        r["slew_ppm"] = float(r["slew_ppm"]) if r["slew_ppm"] else None
+    for k, r in enumerate(rows):
+        try:
+            if None in r or None in r.values():  # DictReader's marks for an extra field and a missing one
+                raise ValueError(f"{len(COLUMNS)} fields expected")
+            for c in INTS:
+                r[c] = int(r[c]) if r[c] != "" else None
+            r["slew_ppm"] = float(r["slew_ppm"]) if r["slew_ppm"] else None
+        except ValueError as e:
+            rows[k] = dict.fromkeys(COLUMNS) | {"phase": r.get("phase") or "",
+                                                "error": f"unreadable row, cut short? ({e})"}
     return rows
 
 
@@ -417,10 +439,10 @@ class NtpLogger:
     network, a bad reply, even a failed write) becomes a row or a printed line, never an exception in the audio loop;
     socket waits release the GIL, so the thread can't stall it."""
 
-    def __init__(self, path, folder, every_s=EVERY_S, servers_fn=servers, query_fn=paced_query):
+    def __init__(self, path, folder, every_s=EVERY_S, servers_fn=None, query_fn=None):
         self.path, self.folder, self.every_s = Path(path), Path(folder), every_s
-        self._servers, self._query = servers_fn, query_fn
-        self._stop, self.rows = threading.Event(), []
+        self._servers, self._query = servers_fn, query_fn  # None: servers and paced_query, looked up at each pass
+        self._stop, self.rows, self._clock = threading.Event(), [], time.perf_counter
         self._file, self._writer = _open_rows(self.path)  # in the caller's thread: refuses an existing file
         self._thread = threading.Thread(target=self._run, name="ntp-logger", daemon=True)
 
@@ -429,18 +451,18 @@ class NtpLogger:
         return self
 
     def _run(self):
-        t0, k = time.perf_counter(), 1
-        while not self._stop.wait(max(0.0, t0 + k * self.every_s - time.perf_counter())):  # a fixed 5-min grid
+        t0, k = self._clock(), 1
+        while not self._stop.wait(max(0.0, t0 + k * self.every_s - self._clock())):  # a fixed 5-min grid
             self._pass()
             k += 1
 
     def _pass(self):
         try:
-            ips = self._servers(self.folder)
+            ips = (self._servers or servers)(self.folder)  # at call time, so a test's patch of clock.servers holds
             for ip in ips[:2]:
                 if self._stop.is_set():  # stopped while resolving (DNS has no timeout) or between the two tries
                     return
-                row = self._query(ip, wait=self._stop.wait)
+                row = (self._query or paced_query)(ip, wait=self._stop.wait)
                 if row is None:  # stopped while waiting its turn
                     return
                 self._write(row)
@@ -617,10 +639,12 @@ def w32tm_stripchart(path, run=subprocess.run, wait=time.sleep, state=None, qpc=
     """Decision 2's cross-check, `w32tm /stripchart /computer:time.nist.gov /samples:5 /period:16 /rdtsc` (5 queries
     16 s apart, no admin), saved verbatim between lines giving QPC and wall time at start and end, then
     `w32tm /query /status /verbose` for reference: its Phase Offset is W32Time's own model (a stale sample minus the
-    slew already applied), not a measurement. Paced like every other query."""
-    wall, path, st = wall or precise_time_ns, Path(path), Path(state or STATE)
-    with _lock, _pace_lock(st, wait):
-        _wait_turn(st, wait, time.time_ns)
+    slew already applied), not a measurement. Paced like every other query (_turn); None, and nothing run, if `wait`
+    reported a stop."""
+    wall, path = wall or precise_time_ns, Path(path)
+    with _turn(Path(state or STATE), wait) as mark:
+        if mark is None:
+            return None
         with open(path, "x", encoding="utf-8") as f:
             f.write(f"# {' '.join(W32TM)}\n# start qpc_ns={qpc()} wall_ns={wall()}\n")
             try:
@@ -629,7 +653,7 @@ def w32tm_stripchart(path, run=subprocess.run, wait=time.sleep, state=None, qpc=
             except (OSError, subprocess.TimeoutExpired) as e:
                 f.write(f"# failed: {e}\n")
             f.write(f"# end qpc_ns={qpc()} wall_ns={wall()}\n")
-            _mark(st, time.time_ns)
+            mark()
             try:
                 r = run(["w32tm", "/query", "/status", "/verbose"], capture_output=True, text=True, errors="replace",
                         timeout=30)
@@ -704,7 +728,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.date and args.phase != "report" and args.date != today():
         ap.error(f"--date {args.date} isn't today ({today()}): live clock samples are taken on the day; tests use --out")
-    wav = Path(args.out) if args.out else fetch.raw_dir(args.date) / "audio.wav"
+    if args.out:
+        wav = Path(args.out)
+    else:  # a report only reads, so it makes no raw folder (review 2026-10-18); fetch.raw_dir does
+        wav = (fetch.RAW / args.date if args.phase == "report" else fetch.raw_dir(args.date)) / "audio.wav"
     if args.phase == "report":
         print(json.dumps(report(wav), indent=2))
         return

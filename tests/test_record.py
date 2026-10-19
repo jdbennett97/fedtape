@@ -76,9 +76,22 @@ def test_longest_pause(tmp_path):
 def test_levels_are_the_same_at_any_block_size(tmp_path):
     rng = np.random.default_rng(0)
     write_wav(tmp_path / "x.wav", rng.integers(-20000, 20000, 3 * RATE + 1234))  # ends in a partial window
-    db_one, peak_one = record.levels(tmp_path / "x.wav", block_windows=10**6)
-    db_many, peak_many = record.levels(tmp_path / "x.wav", block_windows=7)
-    assert len(db_one) == 30 and np.array_equal(db_one, db_many) and peak_one == peak_many
+    db_one, peak_one = record.levels(tmp_path / "x.wav", block_frames=10**8)
+    for block in (7 * 4800, 4801, 1000):  # whole windows per block, then windows straddling the blocks
+        db_many, peak_many = record.levels(tmp_path / "x.wav", block_frames=block)
+        assert len(db_one) == 30 and np.array_equal(db_one, db_many) and peak_one == peak_many, block
+
+
+def test_check_reads_each_wav_once(tmp_path, monkeypatch):
+    """Review 2026-10-18: levels() and silent_runs() each read the whole file (about 1 GB on Oct 28)."""
+    write_wav(tmp_path / "x.wav", np.concatenate([noise(2), dither(0.4), noise(2)]))
+    steady_log(tmp_path / "x.clock.csv", 4.4)
+    scans, real = [], record.scan
+    monkeypatch.setattr(record, "scan", lambda path, *a, **kw: scans.append(path) or real(path, *a, **kw))
+    for name in ("levels", "silent_runs"):
+        monkeypatch.setattr(record, name, lambda *a, **kw: pytest.fail("a second pass over the WAV"))
+    assert record.check(tmp_path / "x.wav")["stalls"] == [{"segment": "x.wav", "at_s": 2.0, "length_s": 0.4}]
+    assert scans == [tmp_path / "x.wav"]
 
 
 def test_check_reports_both(tmp_path):
@@ -201,6 +214,23 @@ def test_check_reports_lost_audio(tmp_path):
     assert abs(r["audio_vs_clock_ppm"]) < 200  # reported for a recording over a minute
 
 
+def test_a_slewing_wall_clock_log_is_not_lost_audio(tmp_path):
+    """Review 2026-10-18: an old two-column log is timed by Windows' wall clock, which W32Time slews (150-220 ppm on
+    Oct 6); against the nominal rate, 200 ppm reads as a 6 ms step every 30 s."""
+    write_wav(tmp_path / "x.wav", noise(1))  # the step test reads only the log
+    for seed, losses in ((0, ()), (1, [(65, 20)]), (2, [(5, 10), (70, 20)])):
+        f, t = reads(130, seed=seed, losses=losses)
+        wall = 10**18 + np.round((t - T0) * (1 + 200e-6)).astype(np.int64)  # a wall clock running 200 ppm fast
+        write_log(tmp_path / "x.clock.csv", [(int(w), int(n)) for n, w in zip(f, wall)])
+        steps = record.check(tmp_path / "x.wav")["loss_steps"]
+        assert len(steps) == len(losses), steps
+        assert all(abs(s["at_s"] - a) <= 2 and abs(s["step_ms"] - ms) < 1.5 for s, (a, ms) in zip(steps, losses)), steps
+    # the slew, despite two losses, to well under the 5 ms floor over 30 s (window minima jitter by ~0.2 ms)
+    assert abs(record.median_rate(f, wall, RATE) / (1e9 / RATE) - 1 - 200e-6) < 50e-6
+    f, t = reads(15)
+    assert record.median_rate(f, t, RATE) == 1e9 / RATE  # two windows: the nominal rate
+
+
 def test_check_covers_every_segment(tmp_path):
     write_wav(tmp_path / "a.wav", noise(20))
     steady_log(tmp_path / "a.clock.csv", 20)
@@ -234,7 +264,19 @@ def test_check_adds_gate_r_clock_checks_and_frame_0_in_utc(tmp_path):
                 w.writerow(row)
     r = record.check(tmp_path / "x.wav")
     assert r["clock"]["fit_ok"] and r["clock"]["brackets_ok"] and r["clock"]["during_ok"]
-    assert abs(r["frame0_utc_ns"] - utc0) < 10**6 and r["frame0_utc"] in ("2026-10-14T17:46:39.999Z", "2026-10-14T17:46:40.000Z")
+    assert abs(r["frame0_utc_ns"]["x.wav"] - utc0) < 10**6
+    assert r["frame0_utc"] in ({"x.wav": "2026-10-14T17:46:39.999Z"}, {"x.wav": "2026-10-14T17:46:40.000Z"})
+
+    # review 2026-10-18: when the first segment read nothing, frame 0 is the next one's, under its own name
+    for p in list(tmp_path.glob("x.*")):  # x.wav and its log become y.seg2.*, the NIST files y.*
+        p.rename(p.with_name(p.name.replace("x.", "y.seg2.", 1) if "clock" in p.name or p.suffix == ".wav"
+                             else p.name.replace("x.", "y.", 1)))
+    write_wav(tmp_path / "y.wav", np.zeros(0))
+    (tmp_path / "y.clock.csv").write_text("time_ns,cumulative_frames,mono_ns\n")
+    r = record.check(tmp_path / "y.wav", video_seconds=20)
+    assert r["empty_segments"] == ["y.wav"] and set(r["frame0_utc"]) == {"y.seg2.wav"}
+    assert abs(r["frame0_utc_ns"]["y.seg2.wav"] - utc0) < 10**6 and r["clock"]["fit_ok"]
+    assert r["trimmed_s"] == {"y.seg2.wav": 20.0} and r["duration_ok"] is False  # two segments: never ok
 
 
 # A stand-in for the pyaudiowpatch module: the speakers and their loopback twin, scripted reads, plus headphones
@@ -250,15 +292,17 @@ HEADPHONES = {"index": 7, "name": "Headphones (Realtek(R) Audio)", "maxOutputCha
 class FakePA:
     paInt16, paWASAPI, paContinue = 8, 13, 0
 
-    def __init__(self, segments, missing=0, open_error=None, read_s=0.0, keepalive_stop=None):
+    def __init__(self, segments, missing=0, open_error=None, read_s=0.0, keepalive_stop=None, watchdog_stop_s=0.0):
         """segments: per loopback opened, (reads, what ends them: an exception instance, a Hang, or None to read
         forever). missing: how many PyAudio instances, after the first, can't find the speaker (a device that's
         gone). read_s: how long each read takes. keepalive_stop: raised (once) by the first keepalive's
-        stop_stream(), e.g. a second Ctrl+C landing during the teardown."""
+        stop_stream(), e.g. a second Ctrl+C landing during the teardown. watchdog_stop_s: how long the watchdog's
+        stop_stream() takes to return (a wedged device), after it has freed the hung read."""
         self.segments, self.missing, self.open_error, self.read_s = list(segments), missing, open_error, read_s
-        self.keepalive_stop = keepalive_stop
+        self.keepalive_stop, self.watchdog_stop_s = keepalive_stop, watchdog_stop_s
         self.alive = self.max_alive = self.instances = 0
         self.opens, self.streams, self.log = [], [], []
+        self.overlap = False  # two threads were inside one stream's stop_stream() or close() at once
 
     def PyAudio(self):
         return FakePyAudio(self)
@@ -313,7 +357,7 @@ class FakeStream:
         if kw.get("input") and not pa.segments:  # an assertion, so the recorder can't take it for a missing device
             raise AssertionError("the recorder opened a segment the test didn't plan")
         self.plan = pa.segments.pop(0) if kw.get("input") else None
-        self.unblocked, self.returned = threading.Event(), False
+        self.unblocked, self.returned, self.busy = threading.Event(), False, 0
 
     def read(self, frames, exception_on_overflow=True):
         reads, end = self.plan
@@ -331,17 +375,29 @@ class FakeStream:
         self.n += 1
         return np.full(frames * 2, 1000 + self.n, np.int16).tobytes()
 
+    def _enter(self):
+        self.pa.overlap |= self.busy > 0
+        self.busy += 1
+
     def stop_stream(self):
-        self.pa.log.append("stop")
-        self.unblocked.set()
-        if self.kw.get("output") and self.pa.keepalive_stop is not None:
-            e, self.pa.keepalive_stop = self.pa.keepalive_stop, None
-            raise e
-        if self.failed:
-            raise OSError("Stream not open")
+        self._enter()
+        try:
+            self.pa.log.append("stop")
+            self.unblocked.set()
+            if threading.current_thread().name == "read-watchdog":
+                time.sleep(self.pa.watchdog_stop_s)
+            if self.kw.get("output") and self.pa.keepalive_stop is not None:
+                e, self.pa.keepalive_stop = self.pa.keepalive_stop, None
+                raise e
+            if self.failed:
+                raise OSError("Stream not open")
+        finally:
+            self.busy -= 1
 
     def close(self):
+        self._enter()
         self.pa.log.append("close")
+        self.busy -= 1
 
 
 class FakeLogger:
@@ -411,6 +467,30 @@ def test_a_device_error_continues_into_a_new_segment(tmp_path, fake_logger):
                      "stop"]
     assert [kw.get("input_device_index", kw.get("output_device_index")) for kw in pa.opens] == [8, 10, 8, 10]
     assert "Unanticipated host error" in dict(events(tmp_path / "r.wav"))["device_error"]
+
+
+def test_a_segment_file_that_cant_be_made_leaves_no_orphan_log(tmp_path, fake_logger, monkeypatch):
+    """Review 2026-10-18: a WAV that couldn't be created left its clock log behind, and every retry then refused
+    the log: a reopen loop for the rest of the press conference (and, for the first segment, a blocked rerun)."""
+    import builtins
+    from pathlib import Path
+
+    fails = {"r.seg2.wav": 1, "f.wav": 1}
+
+    def flaky_open(path, mode="r", *a, **kw):
+        if mode == "xb" and fails.get(Path(path).name):
+            fails[Path(path).name] -= 1
+            raise PermissionError(13, "Access is denied", str(path))
+        return builtins.open(path, mode, *a, **kw)
+
+    monkeypatch.setattr(record, "open", flaky_open, raising=False)
+    pa = FakePA([(5, OSError("unplugged")), (0, None), (3, KeyboardInterrupt())])  # (0, None): the failed attempt
+    segs = record.record(tmp_path / "r.wav", seconds=5, pa=pa, boost=False)
+    assert [s[0].name for s in segs] == ["r.wav", "r.seg2.wav"] and frames_of(tmp_path / "r.seg2.wav")[0] == 3 * 1024
+    assert "Access is denied" in dict(events(tmp_path / "r.wav"))["reopen_failed"]
+    with pytest.raises(PermissionError):  # the first segment's: raised, and nothing left behind to block a rerun
+        record.record(tmp_path / "f.wav", pa=FakePA([(0, None)]), boost=False)
+    assert list(tmp_path.glob("f.*")) == []
 
 
 def test_a_failed_first_open_raises_its_own_error_and_leaves_nothing(tmp_path, fake_logger):
@@ -511,21 +591,32 @@ def test_a_hung_read_is_stopped_by_the_watchdog_and_the_recording_goes_on(tmp_pa
     ev = events(tmp_path / "r.wav")
     kinds = [e[0] for e in ev]
     assert kinds[:3] == ["start", "segment", "watchdog"] and kinds[-2:] == ["segment", "stop"]
-    assert ev[2][1].startswith("no read for 0.3") or ev[2][1].startswith("no read for 0.4")
+    gap = float(ev[2][1].split()[3])  # "no read for 0.35 s: ..."; a busy CI runner may poll late (review 2026-10-18)
+    assert ev[2][1].startswith("no read for ") and 0.3 <= gap < 2
     detail = dict(ev[3:5])["device_error"]
     assert detail == ("OSError('[Errno -9983] Stream is stopped') (after the watchdog)" if raises
                       else "the watchdog stopped a hung read")
     assert pa.max_alive == 1 and pa.alive == 0
 
 
+def test_the_teardown_waits_for_the_watchdog_s_stop(tmp_path, fake_logger, monkeypatch):
+    """Review 2026-10-18: the teardown gave the watchdog 1.25 s, then called into the stream it was still stopping."""
+    monkeypatch.setattr(record, "WATCHDOG_S", 0.3)
+    monkeypatch.setattr(record, "WATCHDOG_POLL_S", 0.05)
+    pa = FakePA([(3, Hang()), (2, KeyboardInterrupt())], watchdog_stop_s=1.6)  # longer than the old 1.05 s join
+    segs = record.record(tmp_path / "r.wav", pa=pa, boost=False)
+    assert [s[0].name for s in segs] == ["r.wav", "r.seg2.wav"] and pa.overlap is False
+    assert not any(t.name == "read-watchdog" for t in threading.enumerate())
+
+
 def test_the_watchdog_leaves_steady_reads_alone(tmp_path, fake_logger, monkeypatch):
-    monkeypatch.setattr(record, "WATCHDOG_S", 0.2)
+    monkeypatch.setattr(record, "WATCHDOG_S", 0.5)  # 25 reads' worth: room for a busy CI runner (review 2026-10-18)
     monkeypatch.setattr(record, "WATCHDOG_POLL_S", 0.02)
-    pa = FakePA([(40, KeyboardInterrupt())], read_s=0.02)  # 0.8 s of reads, each well under the 0.2 s limit
+    pa = FakePA([(75, KeyboardInterrupt())], read_s=0.02)  # 1.5 s of reads: a watchdog never fed would fire
     record.record(tmp_path / "r.wav", pa=pa, boost=False)
     assert "watchdog" not in [e[0] for e in events(tmp_path / "r.wav")]
     assert not any(t.name == "read-watchdog" for t in threading.enumerate())  # stopped with its segment
-    assert frames_of(tmp_path / "r.wav")[0] == 40 * 1024
+    assert frames_of(tmp_path / "r.wav")[0] == 75 * 1024
 
 
 def test_record_logs_the_priority_it_got(tmp_path, fake_logger, monkeypatch):

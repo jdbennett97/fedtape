@@ -295,6 +295,24 @@ def test_a_stop_while_waiting_skips_the_query(tmp_path):
     assert sent == []
 
 
+def test_a_stop_while_waiting_for_another_run_s_lock_sends_nothing(tmp_path):
+    """Review 2026-10-18: a stop during the lock-file wait went ahead anyway when no 16 s gap was left to wait."""
+    lock = clock.STATE.with_name(clock.STATE.name + ".lock")
+    lock.write_text("")  # another run holds its turn
+    sent, ran, waits = [], [], []
+
+    def stop_at_once(s):
+        waits.append(s)
+        return True
+
+    assert clock.paced_query("1.2.3.4", make_socket=lambda: sent.append(1), now=lambda: 10**19,
+                             wait=stop_at_once) is None
+    assert clock.w32tm_stripchart(tmp_path / "x.w32tm_after.txt", run=lambda *a, **kw: ran.append(a),
+                                  wait=stop_at_once) is None
+    assert sent == [] and ran == [] and waits == [0.05, 0.05] and not (tmp_path / "x.w32tm_after.txt").exists()
+    assert lock.exists() and "last_query_wall_ns" not in clock._state(clock.STATE)  # nothing taken, nothing marked
+
+
 def resolver(table):
     calls = []
 
@@ -538,6 +556,30 @@ def test_rows_round_trip_through_the_csv(tmp_path):
         clock._open_rows(tmp_path / "x.ntp_before.csv")
 
 
+def test_a_row_cut_short_is_a_failed_sample_not_a_crash(tmp_path):
+    """Review 2026-10-18: a power cut mid-write leaves a last line cut short; read_rows raised TypeError on it, and a
+    cut number would have passed for a real one."""
+    sim = Sim()
+    good = run(sim) | {"phase": "during"}
+    p = tmp_path / "x.ntp_during.csv"
+    f, w = clock._open_rows(p)
+    with f:
+        w.writerow(good)
+        w.writerow(good)
+    lines = p.read_text().splitlines()
+    garbled = lines[2].split(",")
+    garbled[clock.COLUMNS.index("delay_ns")] = "61x"
+    for cut in (lines[2][:30], lines[2].rsplit(",", 3)[0], lines[2] + ",extra", ",".join(garbled)):
+        q = tmp_path / "y.ntp_during.csv"
+        q.write_text("\n".join(lines[:2] + [cut]))  # no newline at the end, as a cut file has none
+        back = clock.read_rows(q)
+        assert back[0] == good and back[1]["phase"] == "during" and back[1]["error"].startswith("unreadable row"), cut
+        assert all(back[1][c] is None for c in clock.INTS) and clock.ok(back) == [good]
+        q.unlink()
+    rows = clock.read_rows(p)[:1] + [dict.fromkeys(clock.COLUMNS) | {"phase": "during", "error": "unreadable row"}]
+    assert clock.check(rows)["errors"] == ["during: unreadable row"]
+
+
 def test_logger_writes_during_rows_and_never_raises(tmp_path):
     seen = []
 
@@ -621,23 +663,44 @@ def test_logger_refuses_an_existing_file(tmp_path):
         clock.NtpLogger(tmp_path / "e.ntp_during.csv", tmp_path)
 
 
-def test_logger_passes_follow_a_fixed_grid(tmp_path, monkeypatch):
-    """Passes at k * every_s from the start, so a slow pass doesn't push every later one back."""
-    times = []
+def test_logger_passes_follow_a_fixed_grid(tmp_path):
+    """Passes at k * every_s from the start, so a slow pass doesn't push every later one back; one that overruns
+    its slot is followed at once. On a fake clock (review 2026-10-18: real sleeps had 0.25 s of slack on CI)."""
+    now, starts, takes = [100.0], [], iter([100, 350, 100, 100, 100])
+
+    class Stop:  # the logger's stop Event: waiting moves the fake clock on; stop once 5 passes ran
+        def wait(self, s):
+            now[0] += s
+            return len(starts) >= 5
+
+        def is_set(self):
+            return False
+
+        def set(self):
+            pass
 
     def slow_query(ip, wait):
-        times.append(time.perf_counter())
-        time.sleep(0.1)
+        starts.append(now[0] - 100)
+        now[0] += next(takes)
         return rows_on_line([Q0])[0]
 
-    log = clock.NtpLogger(tmp_path / "g.ntp_during.csv", tmp_path, every_s=0.2, servers_fn=lambda f: ["p"],
+    log = clock.NtpLogger(tmp_path / "g.ntp_during.csv", tmp_path, every_s=300, servers_fn=lambda f: ["p"],
                           query_fn=slow_query)
-    t0 = time.perf_counter()
-    log.start()
-    while len(times) < 5 and time.perf_counter() - t0 < 5:
-        time.sleep(0.005)
+    log._stop, log._clock = Stop(), lambda: now[0]
+    log._run()  # in this thread
     log.stop()
-    assert len(times) >= 5 and times[4] - t0 < 1.25  # on the grid: 1.0 s; pushed back by each pass: 5 x 0.3 = 1.5 s
+    assert starts == [300, 600, 950, 1200, 1500]  # pushed back by each pass, they'd be 300, 700, 1350, 1750, 2150
+
+
+def test_the_logger_looks_up_its_helpers_when_it_runs(tmp_path, monkeypatch):
+    """Review 2026-10-18: defaults bound at import time slipped past a patch of clock.servers or clock.paced_query."""
+    asked = []
+    monkeypatch.setattr(clock, "servers", lambda folder: ["9.9.9.9"])
+    monkeypatch.setattr(clock, "paced_query", lambda ip, wait: asked.append(ip) or rows_on_line([Q0])[0])
+    log = clock.NtpLogger(tmp_path / "h.ntp_during.csv", tmp_path)
+    log._pass()
+    log.stop()
+    assert asked == ["9.9.9.9"] and len(clock.read_rows(tmp_path / "h.ntp_during.csv")) == 1
 
 
 STRIPCHART = """Tracking time.nist.gov [132.163.96.4:123].
@@ -716,6 +779,7 @@ def test_the_cli_needs_a_place_and_takes_live_samples_on_the_day_only(tmp_path, 
             clock.main(argv)
     clock.main(["report", "--date", "2026-10-28"])  # a report reads, any day
     assert '"fit_ok": false' in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == []  # and makes no raw folder (review 2026-10-18)
 
 
 def test_an_interrupted_run_still_logs_what_it_wrote(tmp_path, monkeypatch):
