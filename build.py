@@ -110,7 +110,7 @@ def cache_transcription(date):
 
 STEPS = [
     ("transcript.py: turns from the Fed's PDF", lambda d: transcript.build(d)),
-    ("cached transcription (words.parquet)", place_cached),
+    ("cached transcription (words.parquet)", lambda d: place_cached(d)),
     ("align.py: official words pinned to Whisper's times", lambda d: align.build(d)),
     ("anchor.py: audio time to UTC from the networks' clocks", lambda d: anchor.build(d)),
     ("iex.py: decode the IEX TOPS file (about 10 minutes)", lambda d: iex.build(d)),
