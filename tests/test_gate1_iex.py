@@ -89,7 +89,14 @@ def test_iex_coverage(sym):
     report["share_seconds_stale_gt5s"] = round(float((age > 5 * S).mean()), 3)
     print(f"\n{sym} 2:30-3:05 PM coverage: {json.dumps(report)}")
     if sym in COVERAGE_EXCEPTIONS:
+        # the exception holds only while what it rests on holds: the quote, the main line, valid at every bar close
+        # on air, and no move stale
         print(f"{sym}: trade-gap limit not applied ({COVERAGE_EXCEPTIONS[sym]})")
+        try:
+            s = json.loads((DERIVED / "bars_stats.json").read_text())["instruments"][sym]
+        except (FileNotFoundError, KeyError):
+            pytest.skip(f"bars_stats.json has no {sym} yet (uv run python bars.py)")
+        assert s["on_air"]["share_bars_valid_quote"] == 1.0 and s["all_answers"]["stale"] == 0, (sym, s["on_air"])
         return
     assert report["median_trade_gap_s"] is not None and report["median_trade_gap_s"] <= 5
 

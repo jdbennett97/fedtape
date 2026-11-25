@@ -268,6 +268,8 @@ def moves(prices, ans, uncertainty_s, horizons=HORIZONS_S):
         "base_spread_c": (b_ask - b_bid) / 100, "end_spread_c": (e_ask - e_bid) / 100,
         "base_quote_age_s": np.where(b_age >= 0, b_age / NS, np.nan),
         "end_quote_age_s": np.where(e_age >= 0, e_age / NS, np.nan),
+        "base_quote_valid": b_valid, "end_quote_valid": e_valid,  # the standing message itself (the page tells a
+        # quote that only went quiet from an unusable one by these)
         "stale": ~(fresh(b_age, b_valid) & fresh(e_age, e_valid)),
         "wide": ~((b_ask - b_bid <= TICK) & (e_ask - e_bid <= TICK)),  # NaN spreads compare False: flagged
         "below_anchor_resolution": h < 2 * uncertainty_s,

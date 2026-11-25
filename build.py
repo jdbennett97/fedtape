@@ -8,12 +8,12 @@
     uv run python build.py cache            # once per event: log Step 2's outputs in the raw folder
 
 The build:
-1. checks every file in data/raw/<date>/ against MANIFEST.json (size and sha256; the 13.4 GB IEX file takes about a
-   minute) and stops on any mismatch, missing file or file the manifest doesn't list;
+1. checks every file in data/raw/<date>/ against MANIFEST.json (size and sha256; about 15 s, the 13.4 GB IEX file
+   included) and stops on any mismatch, missing file or file the manifest doesn't list;
 2. copies the cached transcription (words.parquet with its run.json and the Gate 2 spot check) from the raw folder
    into data/derived/<date>/: Whisper isn't bit-for-bit reproducible across machines and takes ~17 min, so its words
    are a logged input, like the hand readings;
-3. runs each step's build in order: transcript.py, align.py, anchor.py, iex.py (the ~10-minute decode), bars.py;
+3. runs each step's build in order: transcript.py, align.py, anchor.py, iex.py (the decode: 15-20 minutes for six funds), bars.py;
 4. writes build_summary.json (row counts, chair match, the anchor, every move to 4 decimals) and compares it with the
    committed reference, data/summary/<date>.json, listing every difference;
 5. starts the replay page (app.py) if everything matched.
@@ -43,6 +43,7 @@ SUMMARY_DIR = config.ROOT / "data/summary"
 CACHED = ("words.parquet", "run.json", "spotcheck.json")  # Step 2's outputs, kept in the raw folder
 TRANSIENT = (".part", ".lock", ".tmp")  # an unfinished download or a MANIFEST write in progress
 DIGITS = 4
+TOLERANCE = 1.5 * 10**-DIGITS  # one unit in the last kept digit: a rounding-boundary flip between machines
 
 
 # ---------------------------------------------------------------- 1. raw files against MANIFEST.json
@@ -113,7 +114,7 @@ STEPS = [
     ("cached transcription (words.parquet)", lambda d: place_cached(d)),
     ("align.py: official words pinned to Whisper's times", lambda d: align.build(d)),
     ("anchor.py: audio time to UTC from the networks' clocks", lambda d: anchor.build(d)),
-    ("iex.py: decode the IEX TOPS file (about 10 minutes)", lambda d: iex.build(d)),
+    ("iex.py: decode the IEX TOPS file (15-20 minutes for six funds)", lambda d: iex.build(d)),
     ("bars.py: 1-second bars and moves", lambda d: bars.build(d)),
 ]
 
@@ -156,9 +157,25 @@ def parquet_names(date):
     return names
 
 
+def check_current(date):
+    """Raise unless every derived file the summary reads was built from the current inputs: official words from the
+    current turns and words, anchor.json from the current readings and words, and bars and moves from the current
+    anchor, words and decoded quotes and trades (the page's own check)."""
+    align.check_current(date)
+    a = json.loads((config.DERIVED / date / "anchor.json").read_text())
+    current = {name: fetch.sha256(p) if p.exists() else None for name, p in anchor.input_paths(date).items()}
+    changed = sorted(name for name in current if (a.get("inputs") or {}).get(name) != current[name])
+    if changed:
+        raise ValueError(f"anchor.json was built from older inputs ({', '.join(changed)} changed since): "
+                         "re-run `uv run python anchor.py`, then bars.py")
+    app.check_built(date, INSTRUMENTS)
+
+
 def summary(date):
     """What a build produced, in a form two builds can be compared by: row counts, the alignment, the anchor and
-    every move to DIGITS decimals. Shows price moves, so it carries the IEX citation (Gate 7)."""
+    every move to DIGITS decimals. Shows price moves, so it carries the IEX citation (Gate 7). Refuses derived files
+    that are out of date with each other (check_current)."""
+    check_current(date)
     out = config.DERIVED / date
     words = pd.read_parquet(out / "official_words.parquet")
     chair = words[words.role == "chair"]
@@ -182,7 +199,8 @@ def as_json(s):
 
 
 def compare(got, want, path=""):
-    """Every difference between two summaries, as 'path: this build, reference' lines."""
+    """Every difference between two summaries, as 'path: this build, reference' lines. Floats may differ by one unit
+    in the last kept digit (TOLERANCE); every real change here is far bigger (moves come in half cents)."""
     if isinstance(got, dict) and isinstance(want, dict):
         out = []
         for k in sorted(set(got) | set(want)):
@@ -198,6 +216,8 @@ def compare(got, want, path=""):
         if len(got) != len(want):
             return [f"{path}: {len(got)} items, the reference has {len(want)}"]
         return [d for i, (g, w) in enumerate(zip(got, want)) for d in compare(g, w, f"{path}[{i}]")]
+    if type(got) is float and type(want) is float and abs(got - want) <= TOLERANCE:
+        return []
     return [] if got == want and type(got) is type(want) else [f"{path}: {got!r}, reference {want!r}"]
 
 

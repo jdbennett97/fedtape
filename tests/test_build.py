@@ -240,6 +240,13 @@ def test_compare_lists_each_difference_with_its_path():
                                         "gone: missing from this build", "new: not in the reference"]
 
 
+def test_compare_allows_one_unit_in_the_last_digit_for_floats():
+    assert build.compare({"x": -4.3901}, {"x": -4.39}) == []  # a rounding-boundary flip between machines
+    assert build.compare({"x": -4.3902}, {"x": -4.39}) == ["x: -4.3902, reference -4.39"]
+    assert build.compare({"n": 8101}, {"n": 8100}) == ["n: 8101, reference 8100"]  # counts stay exact
+    assert build.compare({"x": 1.0}, {"x": 1}) == ["x: 1.0, reference 1"]
+
+
 def test_compare_lengths_and_types():
     assert build.compare({"m": [1, 2]}, {"m": [1]}) == ["m: 2 items, the reference has 1"]
     assert build.compare([True], [1]) == ["[0]: True, reference 1"]  # equal in Python, not the same summary
@@ -260,6 +267,35 @@ def test_check_against_reference(dirs, monkeypatch):
     with pytest.raises(FileExistsError):
         build.save_reference(DATE)
     assert json.loads(path.read_text())["moves"]["TLT"][0]["move_c"] == -2.0
+
+
+# ---------------------------------------------------------------- freshness
+
+def test_summary_checks_freshness_before_reading(dirs, monkeypatch):
+    monkeypatch.setattr(build, "check_current", lambda d: (_ for _ in ()).throw(ValueError("stale: " + d)))
+    with pytest.raises(ValueError, match=f"stale: {DATE}"):
+        build.summary(DATE)  # raises before reading any file (none exist here)
+
+
+def test_check_current(dirs, monkeypatch):
+    raw, out = dirs
+    calls = []
+    monkeypatch.setattr(build.align, "check_current", lambda d: calls.append(("align", d)))
+    monkeypatch.setattr(build.app, "check_built", lambda d, syms: calls.append(("built", d, dict(syms))))
+    out.mkdir(parents=True)
+    for p in build.anchor.input_paths(DATE).values():
+        p.write_bytes(p.name.encode())
+    inputs = {name: fetch.sha256(p) for name, p in build.anchor.input_paths(DATE).items()}
+    (out / "anchor.json").write_text(json.dumps({"inputs": inputs}))
+    build.check_current(DATE)
+    assert calls == [("align", DATE), ("built", DATE, dict(build.INSTRUMENTS))]
+    (raw / "anchor_readings.json").write_bytes(b"re-read")
+    with pytest.raises(ValueError, match=r"anchor.json was built from older inputs \(anchor_readings changed"):
+        build.check_current(DATE)
+    (raw / "anchor_readings.json").write_bytes(b"anchor_readings.json")
+    (raw / "headline_bounds.json").unlink()  # a missing input counts as changed too
+    with pytest.raises(ValueError, match="headline_bounds"):
+        build.check_current(DATE)
 
 
 # ---------------------------------------------------------------- the command

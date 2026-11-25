@@ -191,6 +191,13 @@ def build(date=config.DATE):
     return stats
 
 
+def gapless(date=config.DATE):
+    """True when the day's decode lost no IEX messages (0 sequence gaps), so a quote that hasn't changed is still
+    IEX's standing quote, not a hole in the data. False if the decode stats are missing."""
+    p = config.DERIVED / date / "iex_decode_stats.json"
+    return p.exists() and json.loads(p.read_text()).get("seq_gaps") == 0
+
+
 def paths(symbol, date=config.DATE):
     """The decoded files the readers below return."""
     out = config.DERIVED / date

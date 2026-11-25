@@ -27,7 +27,7 @@ Plan, gates and every decision with its evidence: [data/plans/fedtape-v0-plan.md
 2. Put the raw files in `data/raw/2026-09-16/` (see [Raw inputs](#raw-inputs)).
 3. `uv run python build.py`
 
-`build.py` checks every raw file against `data/raw/2026-09-16/MANIFEST.json` (size and sha256) and stops if any is missing, changed or unlisted. It then rebuilds `data/derived/2026-09-16/` step by step, which takes about 12 minutes, most of it decoding the IEX file. It writes `build_summary.json`: row counts, the chair's match rate, the anchor and every move to 4 decimals. It compares that summary with the committed reference, [data/summary/2026-09-16.json](data/summary/2026-09-16.json), made from the original build, and lists any difference. If everything matches, it starts the page at http://127.0.0.1:8080.
+`build.py` checks every raw file against `data/raw/2026-09-16/MANIFEST.json` (size and sha256) and stops if any is missing, changed or unlisted. It then rebuilds `data/derived/2026-09-16/` step by step, which takes 15–20 minutes, almost all of it decoding the IEX file for the six funds. It writes `build_summary.json`: row counts, the chair's match rate, the anchor and every move to 4 decimals. It compares that summary with the committed reference, [data/summary/2026-09-16.json](data/summary/2026-09-16.json), made from the original build, and lists any difference. If everything matches, it starts the page at http://127.0.0.1:8080.
 
 Other commands:
 
@@ -109,7 +109,7 @@ All prices are IEX-only and come from IEX HIST: one exchange's own data, not the
 - **A move is flagged when its window runs into a later turn** (34 of 72 per fund).
 - **Trades are shown alongside as dots.** IEX's trades are sparse, so most trade-based moves would be stale (last trade over 5 s old at one end). That is why the quote midpoint is the main series. Odd lots and extended-hours trades don't set the trade line.
 
-| Fund | IEX spread 1 cent (share of seconds on air) | `wide` moves | Quote unchanged over 5 s | Trade line stale |
+| Fund | IEX spread 1 cent (share of 1-second bar closes on air) | `wide` moves | Quote unchanged over 5 s | Trade line stale |
 |---|---|---|---|---|
 | TLT | 95.6% | 2 of 72 | 0 | 57 of 72 |
 | IEF | 96.8% | 3 | 0 | 70 |
@@ -120,7 +120,7 @@ All prices are IEX-only and come from IEX HIST: one exchange's own data, not the
 
 All six had a valid IEX quote at every second on air.
 
-- **SHY's quote changes rarely.** At 13 of its moves, SHY's quote hadn't changed for over 5 s at one end. That is a quiet quote, not missing data: IEX sends a quote only when its best bid or offer changes, and the Sep 16 decode had no missing IEX messages. During SHY's longest quiet stretch on air (19.7 s), LQD's quote updated 471 times on the same feed. The page shows these moves with a grey note, not a warning.
+- **SHY's quote changes rarely.** At 13 of its moves, SHY's quote hadn't changed for over 5 s at one end. That is a quiet quote, not missing data: IEX sends a quote only when its best bid or offer changes, and the Sep 16 decode had no missing IEX messages. During SHY's longest quiet stretch on air (19.7 s), LQD's quote updated 471 times on the same feed. The page shows these moves with a grey note, not a warning, but only because the decode proved no messages were missing and the quotes at both ends were valid; otherwise they would be shown as stale.
 - **One cent is a coarser step for SHY than for TLT** in yield terms, because SHY's prices react to rates roughly 8 times less.
 - **TIP's spread was often 2 cents**, so a third of its moves are `wide`. Its IEX trades are the sparsest of the six: the median gap between trades from 2:30 to 3:05 PM was 5.3 s, over Gate 1's 5 s limit. It is kept under a written exception, since its quote, the main line, was valid throughout.
 

@@ -124,6 +124,14 @@ def test_tie_rules():
     assert list(bars.trade_sides(p)) == ["above_ask"]  # the trade is compared with the quote strictly before it
 
 
+def test_moves_record_whether_each_ends_standing_quote_is_valid():
+    """The page tells a quote that only went quiet (valid, just old) from an unusable one by these columns."""
+    q = quotes((-20, 99.99, 100.01), (5, 100.00, 100.02, 100, 100, 0x80), (40, 100.00, 100.02))  # halted from 5 s
+    m = bars.moves(bars.Prices(NO_TRADES, q), answer(), 0.001, horizons=(10, 50))
+    assert list(m.base_quote_valid) == [True, True] and list(m.end_quote_valid) == [False, True]
+    assert list(m.stale) == [True, True]  # 20 s old at the start: stale either way; the end at +10 s is unusable
+
+
 def test_trade_line_takes_a_trade_stamped_at_t():
     t = trades((-1, 99.00), (0, 100.00), (9, 100.50), (10, 101.00))
     m = bars.moves(bars.Prices(t, quotes((0, 100.00, 100.01))), answer(), 0.001, horizons=(10,))
