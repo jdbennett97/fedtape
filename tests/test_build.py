@@ -370,10 +370,27 @@ REF = build.reference_path(config.DATE)
 
 
 def real_summary():
-    try:
-        return build.summary(config.DATE)
-    except FileNotFoundError as e:
-        pytest.skip(f"derived files not built yet: {e}")
+    """The real build's summary, or a skip where it isn't built (CI: data/derived is git-ignored). Skips only on
+    missing files: a build that exists but is out of date must still fail (summary's check_current)."""
+    out = config.DERIVED / config.DATE
+    missing = [n for n in [*build.parquet_names(config.DATE), "anchor.json", "align_stats.json", "bars_stats.json"]
+               if not (out / n).exists()]
+    if missing:
+        pytest.skip(f"derived files not built yet: {', '.join(missing[:3])}")
+    return build.summary(config.DATE)
+
+
+def test_real_summary_skips_only_when_unbuilt(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DERIVED", tmp_path)
+    with pytest.raises(pytest.skip.Exception, match="not built yet"):
+        real_summary()
+    out = tmp_path / config.DATE
+    out.mkdir()
+    for n in [*build.parquet_names(config.DATE), "anchor.json", "align_stats.json", "bars_stats.json"]:
+        (out / n).write_bytes(b"")
+    monkeypatch.setattr(build, "check_current", lambda d: (_ for _ in ()).throw(ValueError("out of date")))
+    with pytest.raises(ValueError, match="out of date"):  # built but stale: a failure, not a skip
+        real_summary()
 
 
 def test_the_current_build_equals_the_reference_summary():
