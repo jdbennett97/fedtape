@@ -37,6 +37,24 @@
     "sha256": "5fd0614a5a1ec1c84264ecdc36625c22dc204b7d4a6a9ad8cbdc86da2cd0508a",
     "source": "Step 4 research agents, 2026-09-28 (X post IDs and Newsquawk public feed times)"
   },
+  "run.json": {
+    "bytes": 1118,
+    "fetched_utc": "2026-11-25T01:19:25+00:00",
+    "sha256": "e031859fbfcdfe88f11ae88e147b8c57b2ba3b6e898eb46e47babcd0fc042526",
+    "source": "cached from data/derived/2026-09-16/ (transcribe.py, Step 2); see run.json"
+  },
+  "spotcheck.json": {
+    "bytes": 2403,
+    "fetched_utc": "2026-11-25T01:19:25+00:00",
+    "sha256": "6fa1ff517335bd101987ec654598d1ff4695a0505f39b32f770e27486d332b89",
+    "source": "cached from data/derived/2026-09-16/ (transcribe.py, Step 2); see run.json"
+  },
+  "words.parquet": {
+    "bytes": 103395,
+    "fetched_utc": "2026-11-25T01:19:25+00:00",
+    "sha256": "283d6623f18c6c61ccebf2f50ef31126d0072bf33a97a78765692d8a8d95a9b0",
+    "source": "cached from data/derived/2026-09-16/ (transcribe.py, Step 2); see run.json"
+  },
   "youtube_start_test.json": {
     "bytes": 1820,
     "fetched_utc": "2026-09-25T02:29:11+00:00",
