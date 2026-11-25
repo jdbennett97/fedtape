@@ -65,6 +65,17 @@ SHB = block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
 IDB = block(1, struct.pack("<HHI", 1, 0, 65535) + struct.pack("<HHB3x", 9, 1, 9) + struct.pack("<HH", 0, 0))  # if_tsresol = ns
 
 
+def test_gapless_reads_the_decode_stats(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(iex.config, "DERIVED", tmp_path)
+    assert iex.gapless("2026-01-02") is False  # no stats: nothing proves the feed was complete
+    (tmp_path / "2026-01-02").mkdir()
+    stats = tmp_path / "2026-01-02" / "iex_decode_stats.json"
+    for gaps, want in ((0, True), (3, False), (None, False)):
+        stats.write_text(json.dumps({} if gaps is None else {"seq_gaps": gaps}))
+        assert iex.gapless("2026-01-02") is want, gaps
+
+
 @pytest.mark.parametrize("chunk", [1, 7, 29, 64 << 20])  # small chunks exercise blocks split across reads
 def test_decode_synthetic_capture(tmp_path, monkeypatch, chunk):
     monkeypatch.setattr(iex, "CHUNK", chunk)

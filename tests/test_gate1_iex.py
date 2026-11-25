@@ -14,6 +14,11 @@ from instruments import INSTRUMENTS
 
 DERIVED = config.DERIVED / config.DATE
 SYMBOLS = [s for s, src in INSTRUMENTS.items() if src == "iex_hist"]
+# Funds the trade-gap coverage limit doesn't apply to, each with its written reason (Gate rule: pass, or explain)
+COVERAGE_EXCEPTIONS = {
+    "TIP": "user decision 2026-11-25: median IEX trade gap 5.32 s, but the main line is the quote (Open decision 6), "
+           "valid 100% of the time, with 0 of 72 moves stale",
+}
 S = 10**9
 
 
@@ -83,7 +88,21 @@ def test_iex_coverage(sym):
     age = np.where(i >= 0, ends - all_t[np.maximum(i, 0)], 10 * S)  # no earlier trade counts as stale
     report["share_seconds_stale_gt5s"] = round(float((age > 5 * S).mean()), 3)
     print(f"\n{sym} 2:30-3:05 PM coverage: {json.dumps(report)}")
+    if sym in COVERAGE_EXCEPTIONS:
+        # the exception holds only while what it rests on holds: the quote, the main line, valid at every bar close
+        # on air, and no move stale
+        print(f"{sym}: trade-gap limit not applied ({COVERAGE_EXCEPTIONS[sym]})")
+        try:
+            s = json.loads((DERIVED / "bars_stats.json").read_text())["instruments"][sym]
+        except (FileNotFoundError, KeyError):
+            pytest.skip(f"bars_stats.json has no {sym} yet (uv run python bars.py)")
+        assert s["on_air"]["share_bars_valid_quote"] == 1.0 and s["all_answers"]["stale"] == 0, (sym, s["on_air"])
+        return
     assert report["median_trade_gap_s"] is not None and report["median_trade_gap_s"] <= 5
+
+
+def test_coverage_exceptions_are_listed_funds():
+    assert set(COVERAGE_EXCEPTIONS) <= set(SYMBOLS)
 
 
 def test_no_lost_messages_in_window():

@@ -90,6 +90,12 @@ def test_data_t_gives_each_word_its_utc_to_the_ms(real_model):
     assert off_grid > 0  # why 2 decimals weren't enough: these words printed 1-5 ms off their UTC
 
 
+def test_and_list():
+    assert app.and_list([]) == "" and app.and_list(["TLT"]) == "TLT"
+    assert app.and_list(["TLT", "IEF"]) == "TLT and IEF"
+    assert app.and_list(["TLT", "IEF", "SHY", "TIP"]) == "TLT, IEF, SHY and TIP"
+
+
 def test_word_ms_is_the_utc_ms_minus_the_anchor_ms():
     for air0 in (1_789_583_421_913_000_000, 1_789_583_421_913_999_999, 1_789_583_421_913_000_001):
         for t in (0.0, 13.46, 13.4599999, 593.1236, 1749.0005):
@@ -216,6 +222,7 @@ def test_x_values_are_new_york_wall_clock(real_model):
     (dict(crosses_next_turn=True), "mv-row mv-flag", ["runs into Question 5"], ["cross"]),
     (dict(wide=True), "mv-row mv-flag", ["wide quote"], ["wide"]),
     (dict(stale=True), "mv-row mv-flag", ["stale quote"], ["stale"]),
+    (dict(stale=True, quiet=True), "mv-row", ["quote unchanged over 5 s"], ["quiet"]),  # a note: no amber border
     (dict(move_lo_c=-0.5), "mv-row", ["could be zero"], ["zero"]),
     (dict(below_anchor_resolution=True, stale=True, crosses_next_turn=True), "mv-row mv-grey",
      ["too short to time", "runs into Question 5", "stale quote"], ["grey", "cross", "stale"]),  # grey wins
@@ -233,7 +240,9 @@ def test_flags_on_real_answers(real_model):
         runs = allhtml.count(">runs into ") + allhtml.count(">after the press conference<")
         assert runs == int(m.crosses_next_turn.sum())
         assert allhtml.count(">wide quote<") == int(m.wide.sum())
-        assert allhtml.count(">stale quote<") == int(m.stale.sum())
+        quiet = m.stale & m.base_quote_valid & m.end_quote_valid & app.bars.READERS["iex_hist"].gapless(DATE)
+        assert allhtml.count(">quote unchanged over 5 s<") == int(quiet.sum())
+        assert allhtml.count(">stale quote<") == int((m.stale & ~quiet).sum())
         assert allhtml.count("mv-grey") == int(m.below_anchor_resolution.sum()) + int((m.reason != "").sum())
         zero = 'pill-grey">could be zero<'  # the flag pill (the direction column says it too)
         exact_zero = (m.move_lo_c == 0) & (m.move_hi_c == 0)
@@ -287,10 +296,12 @@ def test_chart_series_are_the_exact_quotes_and_eligible_trades(real_model):
 def test_greyed_and_flagged_look():
     """Gate 6a-2 is about looks: the CSS that greys and flags rows, and the chart colours, must exist."""
     assert ".mv-row.mv-grey{opacity:.45}" in app.CSS and ".mv-row.mv-flag{border-left-color:#EF9F27}" in app.CSS
-    rows = [row(h_s=2, below_anchor_resolution=True), row(h_s=10, wide=True), row(h_s=30, stale=True), row(h_s=60)]
+    rows = [row(h_s=2, below_anchor_resolution=True), row(h_s=10, wide=True), row(h_s=30, stale=True),
+            row(h_s=60, stale=True, quiet=True)]
     data = {"quotes": app.pd.DataFrame({"ts_utc_ns": [0], "bid": [80.99], "ask": [81.0]})}
     a = {"t0_ns": 10**18, "end_ns": 10**18 + 5 * app.NS}
     p = app.patch(rows, a, data, 0, 1.451, ["", "", "", ""], 0)
+    # a quote that only went quiet is a note, not a flag (user decision 2026-11-25), so its range is drawn in ink
     assert [p[f"shapes[{4 + k}].line.color"] for k in range(4)] == [app.GREY, app.AMBER, app.AMBER, app.INK]
     assert p["annotations[1].text"].endswith("(too short)")
 
@@ -442,8 +453,40 @@ def test_answer_view_pads_prices_by_a_cent_and_a_half_with_a_ten_cent_floor(q, w
 def test_examples_show_every_state(real_model):
     ex = app.explainer(real_model)
     assert "Examples, not real data" in ex
-    for pill in ("wide quote", "stale quote", "runs into Question 5", "too short to time", "could be zero"):
+    for pill in ("wide quote", "stale quote", "quote unchanged over 5 s", "runs into Question 5", "too short to time",
+                 "could be zero"):
         assert f">{pill}<" in ex, pill
+
+
+def test_explainer_without_any_price_drops_the_cent_line(real_model):
+    m = {**real_model, "symbols": {s: {**v, "price": float("nan")} for s, v in real_model["symbols"].items()}}
+    ex = app.explainer(m)
+    assert "<dt>1 cent</dt>" not in ex and "About ." not in ex
+    assert "<dt>1 cent</dt><dd>About " in app.explainer(real_model)
+
+
+def test_quiet_moves():
+    m = app.pd.DataFrame({"stale": [True, True, True, False], "base_quote_valid": [True, False, True, True],
+                          "end_quote_valid": [True, True, False, True]})
+    assert list(app.quiet_moves(m, True)) == [True, False, False, False]
+    assert list(app.quiet_moves(m, False)) == [False] * 4
+    old = m.drop(columns=["base_quote_valid", "end_quote_valid"])  # a moves file from before the columns existed
+    assert list(app.quiet_moves(old, True)) == [False] * 4
+
+
+def test_quiet_quotes_need_a_gapless_feed(monkeypatch, real_model):
+    """SHY's 13 Sep 16 stale moves are quiet quotes only because the decode lost nothing; without that proof they
+    are shown as stale."""
+    if "SHY" not in real_model["symbols"]:
+        pytest.skip("SHY not built")
+    cards = "".join(real_model["symbols"]["SHY"]["cards"].values())
+    assert cards.count(">quote unchanged over 5 s<") == 13 and cards.count(">stale quote<") == 0
+    assert "0 a stale quote, 13 a quote unchanged for over 5 s" in real_model["symbols"]["SHY"]["counts"]
+    monkeypatch.setattr(app.bars.READERS["iex_hist"], "gapless", lambda d: False)
+    shy = app.build_model(DATE, {"SHY": "iex_hist"})["symbols"]["SHY"]
+    cards = "".join(shy["cards"].values())
+    assert cards.count(">quote unchanged over 5 s<") == 0 and cards.count(">stale quote<") == 13
+    assert "13 a stale quote, 0 a quote unchanged for over 5 s" in shy["counts"]
 
 
 def test_source_rules():
@@ -566,8 +609,12 @@ async def test_every_answer_seeks_then_plays(user, real_model):
         assert any(f"window.matchMedia({json.dumps(app.NARROW)}).matches" in c for c in codes)
         assert not any('"seek"' in c or '"play"' in c for c in codes), "a second seek from the server"
         assert sum("relayout" in c for c in codes) == len(real_model["symbols"])
+        # no figure resent: every message must be smaller than the smallest figure (a click carries one moves card
+        # per fund, ~20 kB for six; SHY's figure is ~67 kB). A fixed 10 kB limit stopped fitting at six funds.
+        limit = min(len(json.dumps(s["figure"], default=str)) for s in real_model["symbols"].values())
+        assert limit > 40_000, limit  # still far above what a click sends
         for msg in sent:
-            assert len(json.dumps(msg[2], default=str)) < 10_000, (a["label"], msg[1])  # no figure resent
+            assert len(json.dumps(msg[2], default=str)) < limit, (a["label"], msg[1])
             if msg[1] == "update":
                 updated = {int(k) for k in msg[2] if str(k).isdigit()}  # element ids (the message also has '_id')
                 assert not plots & updated, "a plot element was updated (the figure would be resent)"

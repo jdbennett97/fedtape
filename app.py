@@ -95,6 +95,11 @@ def duration(seconds):
     return f"{m} min {s} s" if m else f"{s} s"
 
 
+def and_list(items):
+    """'a', 'a and b', 'a, b and c': the funds in the header and the explainer."""
+    return " and ".join([", ".join(items[:-1]), items[-1]] if len(items) > 1 else items)
+
+
 def clock(seconds):
     m, s = divmod(int(seconds), 60)
     return f"{m}:{s:02d}"
@@ -231,12 +236,16 @@ def move_view(row, into, u):
         pills.append(("amber", "wide quote"))
         keys.append("wide")
     if row["stale"]:
-        pills.append(("red", "stale quote"))
-        keys.append("stale")
+        if row.get("quiet"):  # a valid quote that only went quiet, on a gapless feed: a note (user decision 2026-11-25)
+            pills.append(("grey", "quote unchanged over 5 s"))
+            keys.append("quiet")
+        else:
+            pills.append(("red", "stale quote"))
+            keys.append("stale")
     if direction(row) == "could be zero":
         pills.append(("grey", "could be zero"))
         keys.append("zero")
-    flagged = row["crosses_next_turn"] or row["wide"] or row["stale"]
+    flagged = row["crosses_next_turn"] or row["wide"] or (row["stale"] and not row.get("quiet"))
     cls = "mv-row mv-grey" if grey else "mv-row mv-flag" if flagged else "mv-row"
     return cls, pills, keys
 
@@ -248,8 +257,11 @@ SENTENCES = {
              "answer alone.",
     "wide": "Wide quote: IEX's buy/sell gap was wider than 1 cent at the start or end, so this midpoint may differ "
             "from the national one (by up to half a cent when the gap is 2 cents).",
-    "stale": "Stale quote: IEX's quote at the start or end was unusable or more than 5 s old (a feed gap), so the "
-             "price may be out of date.",
+    "stale": "Stale quote: IEX's quote at the start or end was unusable, or more than 5 s old on a day when IEX "
+             "messages may be missing, so the price may be out of date.",
+    "quiet": "Quote unchanged over 5 s: IEX's quote at the start or end hadn't changed for more than 5 s. IEX sends a "
+             "quote only when its best bid or offer changes, and no IEX messages were missing that day, so it was "
+             "still IEX's price: the fund was just trading quietly on IEX.",
     "zero": "Could be zero: depending on exactly when the word aired, the price may not have moved at all, or moved "
             "the other way.",
     "missing": "No price: IEX had no usable quote at the start or end of this window.",
@@ -486,6 +498,13 @@ def patch(rows, answer, data, offset_ms, u, intos, n_labels):
     return p
 
 
+def quiet_moves(m, gapless):
+    """Which stale moves only went quiet: both ends' standing quotes valid, on a feed that lost no messages. Moves
+    files built before the validity columns existed count as stale."""
+    both_valid = m.get("base_quote_valid", False) & m.get("end_quote_valid", False)
+    return m.stale & both_valid & bool(gapless)
+
+
 def load_symbol(date, sym, src):
     out = config.DERIVED / date
     paths = {"bars": out / f"bars_{sym}.parquet", "moves": out / f"moves_{sym}.parquet"}
@@ -498,7 +517,7 @@ def load_symbol(date, sym, src):
     trades = trades[bars.price_eligible(trades) & (trades.ts_utc_ns >= lo) & (trades.ts_utc_ns < hi)]
     quotes = quotes[bars.valid_quotes(quotes)].drop_duplicates("ts_utc_ns", keep="last")  # one state per ns: feed order
     return {"bars": pd.read_parquet(paths["bars"]), "moves": pd.read_parquet(paths["moves"]), "trades": trades,
-            "quotes": quotes}
+            "quotes": quotes, "gapless": bool(getattr(source, "gapless", lambda d: False)(date))}
 
 
 def check_built(date, symbols):
@@ -543,6 +562,7 @@ def build_model(date, symbols):
     for sym, src in symbols.items():
         data = load_symbol(date, sym, src)
         m = data["moves"]
+        m = m.assign(quiet=quiet_moves(m, data["gapless"]))
         about = instruments.ABOUT.get(sym, "")
         for a in answers:  # and the moves file is the one that build wrote (its t0s match), checked loudly too
             t0 = m.loc[m.turn == a["turn"], "t0"]
@@ -562,7 +582,8 @@ def build_model(date, symbols):
         priced = m[m.reason == ""]
         zero = sum(direction(r) == "could be zero" for r in priced.to_dict("records"))
         counts = (f"Of {len(m)} {sym} moves: {int(priced.crosses_next_turn.sum())} run into a later turn, "
-                  f"{int(priced.wide.sum())} had a wide quote, {int(priced.stale.sum())} a stale quote, "
+                  f"{int(priced.wide.sum())} had a wide quote, {int((priced.stale & ~priced.quiet).sum())} a stale "
+                  f"quote, {int(priced.quiet.sum())} a quote unchanged for over 5 s, "
                   f"{int(priced.below_anchor_resolution.sum())} too short to time; {zero} could be zero over the clock "
                   "range" + (f"; {len(m) - len(priced)} have no price." if len(priced) < len(m) else "."))
         mids = (data["quotes"].bid + data["quotes"].ask) / 2
@@ -639,31 +660,34 @@ background:#E6F1FB;color:#0C447C;font-size:12px;padding:3px 12px;cursor:pointer;
 .mv-head,.mv-row{grid-template-columns:46px 66px minmax(0,1fr) 70px;gap:6px}.ft-follow-box{display:none}}
 """
 
-EXAMPLE_ROWS = [  # labelled examples of every state, drawn by the real renderer (Sep 16 has no greyed or stale moves)
+EXAMPLE_ROWS = [  # labelled examples of every state, drawn by the real renderer (Sep 16 has no greyed moves)
     dict(h_s=10, move_c=2.0, move_bp=2.5, move_lo_c=1.5, move_hi_c=2.5, base_mid=81.0, crosses_next_turn=False,
          wide=False, stale=False, below_anchor_resolution=False, reason=""),
     dict(h_s=30, move_c=-1.0, move_bp=-1.2, move_lo_c=-2.0, move_hi_c=0.5, base_mid=81.0, crosses_next_turn=False,
          wide=True, stale=False, below_anchor_resolution=False, reason=""),
     dict(h_s=60, move_c=-3.0, move_bp=-3.7, move_lo_c=-3.5, move_hi_c=-2.5, base_mid=81.0, crosses_next_turn=False,
-         wide=False, stale=True, below_anchor_resolution=False, reason=""),
+         wide=False, stale=True, quiet=False, below_anchor_resolution=False, reason=""),
     dict(h_s=120, move_c=4.0, move_bp=4.9, move_lo_c=3.0, move_hi_c=5.0, base_mid=81.0, crosses_next_turn=True,
          wide=False, stale=False, below_anchor_resolution=False, reason=""),
     dict(h_s=2, move_c=0.5, move_bp=0.6, move_lo_c=0.0, move_hi_c=1.0, base_mid=81.0, crosses_next_turn=False,
          wide=False, stale=False, below_anchor_resolution=True, reason=""),
+    dict(h_s=30, move_c=0.0, move_bp=0.0, move_lo_c=0.0, move_hi_c=0.0, base_mid=81.0, crosses_next_turn=False,
+         wide=False, stale=True, quiet=True, below_anchor_resolution=False, reason=""),
 ]
 
 
 def explainer(m):
     u = m["u"]
     abouts = "".join(f"<dt>{html.escape(s)}</dt><dd>{html.escape(v['about'] or s)}</dd>" for s, v in m["symbols"].items())
-    rows, lines = moves_rows_html(EXAMPLE_ROWS, ["", "", "", "runs into Question 5", ""], u)
+    rows, lines = moves_rows_html(EXAMPLE_ROWS, ["", "", "", "runs into Question 5", "", ""], u)
     notes = "".join(f'<div class="mv-line">{html.escape(x)}</div>' for x in lines)
-    per_cent = " and ".join(f"{100 / v['price']:.1f} bp of {html.escape(s)}'s price (${v['price']:.0f})"
-                            for s, v in m["symbols"].items() if v["price"] == v["price"])  # NaN-safe
+    per_cent = and_list([f"{100 / v['price']:.1f} bp of {html.escape(s)}'s price (${v['price']:.0f})"
+                         for s, v in m["symbols"].items() if v["price"] == v["price"]])  # NaN-safe
+    one_cent = f"<dt>1 cent</dt><dd>About {per_cent}. A basis point (bp) is 1/100 of 1%.</dd>" if per_cent else ""
     return f"""<details open class="ft-explain"><summary>How to read this page</summary><dl>{abouts}
 <dt>Bid / ask</dt><dd>The best prices to sell / buy on IEX right now; the gap between them is the spread.</dd>
 <dt>Midpoint</dt><dd>Halfway between bid and ask: the dark line. With a 1-cent spread it moves in half-cent steps.</dd>
-<dt>1 cent</dt><dd>About {per_cent}. A basis point (bp) is 1/100 of 1%.</dd>
+{one_cent}
 <dt>Change</dt><dd>The midpoint 10, 30, 60 and 120 s after the answer's first word aired, minus the midpoint at that word.</dd>
 <dt>±{u:.2f} s</dt><dd>We know when each word aired to about ±{u:.2f} s (from TV networks' on-screen clocks). The
 range is every change you'd get if the word aired anywhere in that window.</dd>
@@ -722,8 +746,7 @@ def root(date):
     ui.on("ft_audio_failed", lambda e: ui.notify(f"The audio didn't start ({e.args}). Try the play button on the "
                                                  "player.", type="warning"))
     day = datetime.fromisoformat(date)
-    syms = list(m["symbols"])
-    funds = " and ".join([", ".join(syms[:-1]), syms[-1]] if len(syms) > 1 else syms)
+    funds = and_list(list(m["symbols"]))
     with page:
         with ui.element("div").classes("ft-top"):
             ui.html(f'<div class="ft-title">fedtape · FOMC press conference, {day:%a %b} {day.day} {day.year}</div>'
