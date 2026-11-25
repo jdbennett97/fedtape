@@ -2,7 +2,20 @@
 
 FOMC press-conference words pinned to second-level market moves. Analysis and education only — not investment advice.
 
-v0 covers one event: the Federal Reserve's Sep 16, 2026 press conference (Chairman Warsh) against TLT (iShares 20+ Year Treasury Bond ETF) and IEF (iShares 7-10 Year Treasury Bond ETF). Every word of the official transcript gets a time in the Fed's audio. That audio time is tied to UTC through the clocks TV networks showed on screen while they aired the press conference. Each of the chair's 18 answers then shows what each fund's price did 10, 30, 60 and 120 seconds after the answer's first word, with the range those moves could take if the clock is off by up to its uncertainty.
+v0 covers one event: the Federal Reserve's Sep 16, 2026 press conference (Chairman Warsh), against six bond funds.
+
+| Fund | What it holds |
+|---|---|
+| SHY | 1–3 year Treasuries: the short end of the curve, the part most sensitive to Fed policy |
+| IEF | 7–10 year Treasuries |
+| TLT | 20+ year Treasuries |
+| TIP | Inflation-protected Treasuries (TIPS) |
+| LQD | Investment-grade corporate bonds |
+| HYG | High-yield corporate bonds |
+
+All six are iShares ETFs.
+
+Every word of the official transcript gets a time in the Fed's audio. That audio time is tied to UTC through the clocks TV networks showed on screen while they aired the press conference. Each of the chair's 18 answers then shows what each fund's price did 10, 30, 60 and 120 seconds after the answer's first word, with the range those moves could take if the clock is off by up to its uncertainty.
 
 The replay page plays the press conference. The word being spoken is highlighted, a cursor follows it on each price chart, and clicking an answer plays it from its first word.
 
@@ -91,10 +104,25 @@ Moves at horizons shorter than twice the uncertainty (2.9 s) would be greyed out
 
 All prices are IEX-only and come from IEX HIST: one exchange's own data, not the consolidated tape.
 
-- **The main line is the midpoint of IEX's own best bid and offer, not the national best bid and offer (NBBO).** The national best bid can't be below IEX's bid, nor the national best offer above IEX's offer. So whenever IEX's spread is 1 cent, the IEX midpoint equals the NBBO midpoint, unless the NBBO is locked or crossed, which IEX data can't show. IEX's spread was 1 cent 95.6% of the time the Sep 16 press conference was on air, and 2 cents otherwise. A move is flagged `wide` when IEX's spread at either end was over 1 cent (2 of 72 TLT moves, 3 of 72 IEF).
-- **Trades are shown alongside as dots.** IEX's trades are sparse, so most trade-based moves would be stale: for 57 of 72 TLT moves, the last trade is over 5 s old at one end. That is why the quote midpoint is the main series. Odd lots and extended-hours trades don't set the trade line.
+- **The main line is the midpoint of IEX's own best bid and offer, not the national best bid and offer (NBBO).** The national best bid can't be below IEX's bid, nor the national best offer above IEX's offer. So whenever IEX's spread is 1 cent, the IEX midpoint equals the NBBO midpoint, unless the NBBO is locked or crossed, which IEX data can't show. A move is flagged `wide` when IEX's spread at either end was over 1 cent.
 - **Each move carries an anchor range**: the smallest and largest move as the answer's start shifts across ±1.451 s.
 - **A move is flagged when its window runs into a later turn** (34 of 72 per fund).
+- **Trades are shown alongside as dots.** IEX's trades are sparse, so most trade-based moves would be stale (last trade over 5 s old at one end). That is why the quote midpoint is the main series. Odd lots and extended-hours trades don't set the trade line.
+
+| Fund | IEX spread 1 cent (share of seconds on air) | `wide` moves | Quote unchanged over 5 s | Trade line stale |
+|---|---|---|---|---|
+| TLT | 95.6% | 2 of 72 | 0 | 57 of 72 |
+| IEF | 96.8% | 3 | 0 | 70 |
+| SHY | 96.6% | 2 | 13 | 71 |
+| TIP | 77.0% | 27 | 0 | 72 |
+| LQD | 89.9% | 10 | 0 | 48 |
+| HYG | 96.3% | 12 | 0 | 61 |
+
+All six had a valid IEX quote at every second on air.
+
+- **SHY's quote changes rarely.** At 13 of its moves, SHY's quote hadn't changed for over 5 s at one end. That is a quiet quote, not missing data: IEX sends a quote only when its best bid or offer changes, and the Sep 16 decode had no missing IEX messages. During SHY's longest quiet stretch on air (19.7 s), LQD's quote updated 471 times on the same feed. The page shows these moves with a grey note, not a warning.
+- **One cent is a coarser step for SHY than for TLT** in yield terms, because SHY's prices react to rates roughly 8 times less.
+- **TIP's spread was often 2 cents**, so a third of its moves are `wide`. Its IEX trades are the sparsest of the six: the median gap between trades from 2:30 to 3:05 PM was 5.3 s, over Gate 1's 5 s limit. It is kept under a written exception, since its quote, the main line, was valid throughout.
 
 Charts are labelled "IEX-only prices: IEX quote midpoint (line), IEX trades (dots)".
 
@@ -105,7 +133,7 @@ Charts are labelled "IEX-only prices: IEX quote midpoint (line), IEX trades (dot
 - **When the chair spoke.** Times are air times on three networks' clocks. Room time is known only to a ~5.7 s window.
 - **Sub-second word timing.** Whisper's word times are good to roughly half a second, and 6.4% of word clips are mostly pause. Unmatched words (1.9% of the chair's) are interpolated. Their listening spot check (Gate 3) was deferred and hasn't been done.
 - **A clock checked against UTC.** The 0.5 s clock allowance is an assumption. Three networks agreeing bounds only their relative error.
-- **Statistics.** This is one press conference and two funds. Nothing here is a significance test or a trading signal.
+- **Statistics.** This is one press conference and six funds. Nothing here is a significance test or a trading signal.
 - **Everything after 4:00:10 PM ET.** The IEX decode stops at 4:00:10 PM ET by IEX's own clock, so a trade break IEX sent later that day isn't applied. There were none in the window on Sep 16.
 
 ## Development

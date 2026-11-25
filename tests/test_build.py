@@ -349,6 +349,6 @@ def test_the_reference_summary_has_every_move_and_the_iex_citation():
     assert ref["prices"]["citation"] == ("Data provided for free by IEX. By accessing or using IEX Historical Data, you "
                                          "agree to the IEX Historical Data Terms of Use.")
     assert ref["prices"]["terms"] == "https://www.iex.io/legal/hist-data-terms"
-    assert {sym: len(m) for sym, m in ref["moves"].items()} == {"TLT": 72, "IEF": 72}
+    assert {sym: len(m) for sym, m in ref["moves"].items()} == {s: 72 for s in ("TLT", "IEF", "SHY", "TIP", "LQD", "HYG")}
     assert ref["anchor"]["air_t0_utc"] == "2026-09-16T18:30:21.913Z" and ref["anchor"]["uncertainty_s"] == 1.451
     assert ref["rows"]["bars_TLT.parquet"] == 8100 and ref["align"]["chair_matched_pct"] == 98.0653

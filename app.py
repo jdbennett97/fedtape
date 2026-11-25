@@ -95,6 +95,11 @@ def duration(seconds):
     return f"{m} min {s} s" if m else f"{s} s"
 
 
+def and_list(items):
+    """'a', 'a and b', 'a, b and c': the funds in the header and the explainer."""
+    return " and ".join([", ".join(items[:-1]), items[-1]] if len(items) > 1 else items)
+
+
 def clock(seconds):
     m, s = divmod(int(seconds), 60)
     return f"{m}:{s:02d}"
@@ -231,12 +236,12 @@ def move_view(row, into, u):
         pills.append(("amber", "wide quote"))
         keys.append("wide")
     if row["stale"]:
-        pills.append(("red", "stale quote"))
+        pills.append(("grey", "quote unchanged over 5 s"))  # a note, not a warning (user decision 2026-11-25)
         keys.append("stale")
     if direction(row) == "could be zero":
         pills.append(("grey", "could be zero"))
         keys.append("zero")
-    flagged = row["crosses_next_turn"] or row["wide"] or row["stale"]
+    flagged = row["crosses_next_turn"] or row["wide"]
     cls = "mv-row mv-grey" if grey else "mv-row mv-flag" if flagged else "mv-row"
     return cls, pills, keys
 
@@ -248,8 +253,9 @@ SENTENCES = {
              "answer alone.",
     "wide": "Wide quote: IEX's buy/sell gap was wider than 1 cent at the start or end, so this midpoint may differ "
             "from the national one (by up to half a cent when the gap is 2 cents).",
-    "stale": "Stale quote: IEX's quote at the start or end was unusable or more than 5 s old (a feed gap), so the "
-             "price may be out of date.",
+    "stale": "Quote unchanged over 5 s: IEX's quote at the start or end hadn't changed for more than 5 s (or was "
+             "unusable). IEX sends a quote only when its best bid or offer changes, so an unchanged quote is still "
+             "IEX's price: the fund was just trading quietly on IEX.",
     "zero": "Could be zero: depending on exactly when the word aired, the price may not have moved at all, or moved "
             "the other way.",
     "missing": "No price: IEX had no usable quote at the start or end of this window.",
@@ -562,7 +568,7 @@ def build_model(date, symbols):
         priced = m[m.reason == ""]
         zero = sum(direction(r) == "could be zero" for r in priced.to_dict("records"))
         counts = (f"Of {len(m)} {sym} moves: {int(priced.crosses_next_turn.sum())} run into a later turn, "
-                  f"{int(priced.wide.sum())} had a wide quote, {int(priced.stale.sum())} a stale quote, "
+                  f"{int(priced.wide.sum())} had a wide quote, {int(priced.stale.sum())} a quote unchanged for over 5 s, "
                   f"{int(priced.below_anchor_resolution.sum())} too short to time; {zero} could be zero over the clock "
                   "range" + (f"; {len(m) - len(priced)} have no price." if len(priced) < len(m) else "."))
         mids = (data["quotes"].bid + data["quotes"].ask) / 2
@@ -639,7 +645,7 @@ background:#E6F1FB;color:#0C447C;font-size:12px;padding:3px 12px;cursor:pointer;
 .mv-head,.mv-row{grid-template-columns:46px 66px minmax(0,1fr) 70px;gap:6px}.ft-follow-box{display:none}}
 """
 
-EXAMPLE_ROWS = [  # labelled examples of every state, drawn by the real renderer (Sep 16 has no greyed or stale moves)
+EXAMPLE_ROWS = [  # labelled examples of every state, drawn by the real renderer (Sep 16 has no greyed moves)
     dict(h_s=10, move_c=2.0, move_bp=2.5, move_lo_c=1.5, move_hi_c=2.5, base_mid=81.0, crosses_next_turn=False,
          wide=False, stale=False, below_anchor_resolution=False, reason=""),
     dict(h_s=30, move_c=-1.0, move_bp=-1.2, move_lo_c=-2.0, move_hi_c=0.5, base_mid=81.0, crosses_next_turn=False,
@@ -658,8 +664,8 @@ def explainer(m):
     abouts = "".join(f"<dt>{html.escape(s)}</dt><dd>{html.escape(v['about'] or s)}</dd>" for s, v in m["symbols"].items())
     rows, lines = moves_rows_html(EXAMPLE_ROWS, ["", "", "", "runs into Question 5", ""], u)
     notes = "".join(f'<div class="mv-line">{html.escape(x)}</div>' for x in lines)
-    per_cent = " and ".join(f"{100 / v['price']:.1f} bp of {html.escape(s)}'s price (${v['price']:.0f})"
-                            for s, v in m["symbols"].items() if v["price"] == v["price"])  # NaN-safe
+    per_cent = and_list([f"{100 / v['price']:.1f} bp of {html.escape(s)}'s price (${v['price']:.0f})"
+                         for s, v in m["symbols"].items() if v["price"] == v["price"]])  # NaN-safe
     return f"""<details open class="ft-explain"><summary>How to read this page</summary><dl>{abouts}
 <dt>Bid / ask</dt><dd>The best prices to sell / buy on IEX right now; the gap between them is the spread.</dd>
 <dt>Midpoint</dt><dd>Halfway between bid and ask: the dark line. With a 1-cent spread it moves in half-cent steps.</dd>
@@ -722,8 +728,7 @@ def root(date):
     ui.on("ft_audio_failed", lambda e: ui.notify(f"The audio didn't start ({e.args}). Try the play button on the "
                                                  "player.", type="warning"))
     day = datetime.fromisoformat(date)
-    syms = list(m["symbols"])
-    funds = " and ".join([", ".join(syms[:-1]), syms[-1]] if len(syms) > 1 else syms)
+    funds = and_list(list(m["symbols"]))
     with page:
         with ui.element("div").classes("ft-top"):
             ui.html(f'<div class="ft-title">fedtape · FOMC press conference, {day:%a %b} {day.day} {day.year}</div>'
