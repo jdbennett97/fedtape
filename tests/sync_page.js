@@ -1,8 +1,8 @@
-// A fake page for sync.js's browser half, run under node by tests/test_sync_js.py: just enough DOM, audio element,
-// Plotly and requestAnimationFrame for sync.js to start and run. Each scenario loads sync.js afresh into a new page and
+// A fake page for sync.js's browser half, run under node by tests/test_sync_js.py: just enough DOM, audio element
+// and requestAnimationFrame for sync.js to start and run. Each scenario loads sync.js afresh into a new page and
 // reports what happened; the Python side decides what should have. (Adapted from the Step 6b review's mutation tester:
 // without it, no test ran this half of sync.js, and 13 one-line breakages of it went unnoticed.)
-// argv[2] = sync.js; stdin = {ft, words: [{t, label}], range, gap_range, band, j, gap, far}.
+// argv[2] = sync.js; stdin = {ft, words: [{t, label}], far}.
 'use strict';
 const fs = require('fs');
 const SYNC = process.argv[2];
@@ -60,12 +60,12 @@ function matchOne(node, s) {  // tag, .class and [attr] compounds: all sync.js a
   return true;
 }
 
-function load({ narrow = false, ready = null, range = input.range, orphan = false } = {}) {
-  const ft = JSON.parse(JSON.stringify(input.ft));
-  const raf = [], relayouts = [], docListeners = {}, winListeners = {};
+function load({ narrow = false, orphan = false } = {}) {
+  const ft = input.ft;
+  const raf = [], events = [], docListeners = {}, winListeners = {};
   const html = new Node('html'), body = new Node('body'), layout = new Node('div', { cls: ['q-layout'] });
-  const col = new Node('div', { cls: ['ft-col'] }), charts = new Node('div', { cls: ['ft-col'] });
-  html.append(body.append(layout.append(col, charts.append(new Node('div', { cls: ['ft-chart'] })))));
+  const col = new Node('div', { cls: ['ft-col'] }), side = new Node('div', { cls: ['ft-col', 'ft1-side'] });
+  html.append(body.append(layout.append(col, side)));
   Object.assign(col, {
     clientTop: 0, clientHeight: COL_H, clientWidth: COL_W, scrollTop: 0, scrollHeight: input.words.length * LINE + 400,
     scrolls: [],
@@ -82,10 +82,10 @@ function load({ narrow = false, ready = null, range = input.range, orphan = fals
       return;
     }
     let box = boxes[w.label];
-    if (!box) {  // a turn: answers are cards with a "Play answer" button (Quasar leaves focus on its helper span)
+    if (!box) {  // a turn: answers are cards with a play button (a click leaves the focus on it)
       box = boxes[w.label] = new Node('div', { cls: ['a-body'], dataset: { now: w.label } });
       if (/^(Answer|Opening)/.test(w.label)) {
-        const button = new Node('button').append(new Node('span', { cls: ['q-focus-helper'] }));
+        const button = new Node('button', { cls: ['ft1-play'] });
         const card = new Node('div', { cls: ['answer'] }).append(button, box);
         card.getBoundingClientRect = () => { const r = box.getBoundingClientRect(); return { top: r.top - 30, bottom: r.bottom }; };
         col.append(card);
@@ -102,32 +102,26 @@ function load({ narrow = false, ready = null, range = input.range, orphan = fals
   const media = { matches: narrow, addEventListener() {} };
   const audio = new Node('audio');
   Object.assign(audio, { currentTime: 0, paused: true, seeking: false });
-  const plots = {}, isReady = {};
-  for (const [sym, id] of Object.entries(ft.plots)) {
-    const gd = { _fullLayout: {}, layout: { xaxis: { range: range.slice() }, yaxis: {}, shapes: [{}] }, data: input.band };
-    plots[id] = { $el: gd, Plotly: { relayout(g, p) {
-      relayouts.push({ sym, p });
-      if (p['xaxis.range']) g.layout.xaxis.range = p['xaxis.range'];
-    } } };
-    isReady[id] = ready ? ready.includes(sym) : true;
-  }
   global.window = { FT: ft, matchMedia: () => media,
                     addEventListener: (t, f) => { (winListeners[t] = winListeners[t] || []).push(f); } };
   global.document = {
     readyState: 'complete', body, documentElement: html,
     addEventListener: (t, f) => { (docListeners[t] = docListeners[t] || []).push(f); },
+    dispatchEvent: (e) => { for (const f of docListeners[e.type] || []) f(e); },
     querySelectorAll: (s) => (s === '.w[data-t]' ? spans : []),
     querySelector: (s) => (s === `#c${ft.now} .ft-now` ? nowEl : s === '.ft-follow' ? pill : null),
   };
   global.getHtmlElement = (id) => (id === ft.audio ? audio : null);
-  global.getElement = (id) => (isReady[id] ? plots[id] : null);
   global.requestAnimationFrame = (cb) => { raf.push(cb); return raf.length; };
-  global.setInterval = () => 0;  // init()'s wait for plotly.js: the scenarios drive updates themselves
-  global.clearInterval = () => {};
+  const lit = () => spans.map((s, i) => (s.cls.has('now') ? i : -1)).filter((i) => i >= 0);
+  // a listener of the word hook, as onechart.js is: what it is sent, and what it finds on the page at that moment
+  document.addEventListener('fedtape:word', (e) => {
+    events.push({ detail: e.detail, word: window.FT_sync.word(), lit: lit(), now: nowEl.textContent });
+  });
   delete require.cache[require.resolve(SYNC)];
   require(SYNC);
 
-  const p = { audio, col, charts, body, spans, nowEl, pill, relayouts, raf, isReady, ft };
+  const p = { audio, col, side, body, spans, nowEl, pill, raf, events, lit };
   p.state = () => window.FT_sync.state();
   p.seek = (t) => {  // as the media element does it: seeking is set at once, the events follow
     audio.seeking = true;
@@ -139,9 +133,6 @@ function load({ narrow = false, ready = null, range = input.range, orphan = fals
   p.play = () => { audio.paused = false; audio.fire('play'); };
   p.pause = () => { audio.paused = true; audio.fire('pause'); };
   p.frame = (t) => { audio.currentTime = t; raf.splice(0).forEach((cb) => cb(0)); };
-  p.lit = () => spans.map((s, i) => (s.cls.has('now') ? i : -1)).filter((i) => i >= 0);
-  p.last = (sym) => { const r = relayouts.filter((x) => x.sym === sym); return r.length ? r[r.length - 1].p : null; };
-  p.turned = () => Object.keys(ft.plots).some((s) => relayouts.some((r) => r.sym === s && 'xaxis.range' in r.p));
   p.key = (key, target, mods = {}) => (docListeners.keydown || []).forEach((f) => f(Object.assign({ key, target }, mods)));
   p.press = (target, offsetX = 0) => {  // capture on the document first, then the column if the press is inside it
     (docListeners.pointerdown || []).forEach((f) => f({ target, offsetX }));
@@ -154,19 +145,18 @@ function load({ narrow = false, ready = null, range = input.range, orphan = fals
 }
 
 const t = (k) => parseFloat(input.words[k].t);
-const syms = Object.keys(input.ft.plots);
-const { j: J, gap: G, far: FAR } = input;
+const FAR = input.far;
 const out = {};
 
-// 1. on load (before the first word): cursors hidden through shapes[0], the Now line empty
+// 1. on load (before the first word): no word, so nothing to announce, and the Now line is empty
 let p = load();
-out.load = { now: p.nowEl.textContent, last: syms.map((s) => p.last(s)) };
+out.load = { now: p.nowEl.textContent, lit: p.lit(), events: p.events.slice(), word: window.FT_sync.word() };
 
-// 2. a paused seek to every word shows that word; a seek never turns the page
+// 2. a paused seek to every word shows that word and announces it
 out.seeks = input.words.map((w, k) => {
+  p.events.length = 0;
   p.seek(t(k));
-  return { lit: p.lit(), now: p.nowEl.textContent, x: syms.map((s) => p.last(s)['shapes[0].x0']),
-           visible: syms.map((s) => p.last(s)['shapes[0].visible']), turned: p.turned() };
+  return { lit: p.lit(), now: p.nowEl.textContent, events: p.events.slice() };
 });
 
 // 3. a seek that lands a hair short of a word still lights it (EARLY_S); 3 ms short doesn't
@@ -177,42 +167,37 @@ const short = p.lit();
 p.seek(t(first) - 0.003);
 out.slack = { first, half_ms_short: short, three_ms_short: p.lit() };
 
-// 4. playback across the right edge turns the page (and refits the price axis); the loop stops once paused
+// 4. the hook: one event per change of word. Nothing inside a word, whichever event or frame looks; one event with no
+// word on going back before the first one, and nothing more while it stays there; playback sends one per word
 p = load();
+p.seek(t(5));
+p.seek(t(5) + 0.1);
+p.audio.fire('timeupdate');
 p.play();
-[J - 1, J, J + 1].forEach((k) => p.frame(t(k)));
-out.turn = { ranges: syms.map((s) => p.last(s)['xaxis.range'] || null), y: syms.map((s) => p.last(s)['yaxis.range'] || null) };
+p.frame(t(5) + 0.2);
 p.pause();
-p.frame(t(J + 2));
-out.loop_stops = p.raf.length;
-
-// 5. ... also when the edge falls inside a long pause between words (frames keep coming through the pause)
-p = load({ range: input.gap_range });
+const within = p.events.length;
+p.events.length = 0;
+p.seek(0);
+const before = { events: p.events.slice(), lit: p.lit(), now: p.nowEl.textContent };
+p.events.length = 0;
+p.seek(0.1);
+const still = p.events.length;
+p.events.length = 0;
 p.play();
-for (let a = t(G) - 0.1; a <= t(G + 1) + 0.1; a += 0.016) p.frame(a);
-out.gap_turn = { ranges: syms.map((s) => (p.relayouts.filter((r) => r.sym === s && r.p['xaxis.range']).pop() || { p: {} }).p['xaxis.range'] || null),
-                 cursor: syms.map((s) => p.last(s)['shapes[0].x0']) };
+for (let k = 0; k < 4; k++) for (const d of [0, 0.15, 0.3]) p.frame(t(k) + d);
+out.hook = { within, before, still, played: p.events.map((e) => e.lit[0]) };
 
-// 6. never on a seek: a paused seek across the edge, or a frame that sees the new time before 'seeking' fires
-p = load();
-p.seek(t(J));
-p.seek(t(J + 1));
-const pausedSeek = p.turned();
+// 5. the loop runs while playing and stops once paused
 p = load();
 p.play();
-p.frame(t(J));
-p.audio.seeking = true;
-p.frame(t(J + 1));
-out.no_turn_on_seek = { paused_seek: pausedSeek, frame_before_seeking_event: p.turned() };
+p.frame(t(1));
+const playing = p.raf.length;
+p.pause();
+p.frame(t(2));
+out.loop = { playing, paused: p.raf.length };
 
-// 7. nor on a jump of more than 2 s of audio between two ticks (no seek event seen)
-p = load();
-p.play();
-p.frame(t(J));
-p.frame(t(FAR));
-out.no_turn_on_jump = p.turned();
-
-// 8. follow: scroll to a word out of view; a wheel stops it and shows the button; pause hides it; a seek resumes
+// 6. follow: scroll to a word out of view; a wheel stops it and shows the button; pause hides it; a seek resumes
 p = load();
 p.play();
 p.frame(t(FAR));
@@ -234,12 +219,12 @@ out.follow = { scrolled_to: scrolledTo, following_after_own_scroll: followingAft
                scrolled_after_wheel: scrolledAfterWheel, paused_pill_hidden: pausedPillHidden,
                following_after_seek: p.state().following };
 
-// 9. after a seek to a turn's first word, its card is aligned with the top (as a chip click's scrollIntoView does)
+// 7. after a seek to a turn's first word, its card is aligned with the top
 p = load();
 p.seek(t(first));
 out.seek_aligns_card = p.col.scrolls;
 
-// 10. the button brings the word back and hides
+// 8. the button brings the word back and hides
 p = load();
 p.play();
 p.frame(t(FAR));
@@ -248,51 +233,43 @@ p.scrollCol(0);
 p.pill.fire('click');
 out.button = { following: p.state().following, pill_hidden: p.pill.hidden, scrolls: p.col.scrolls.length };
 
-// 11. keys: a scroll key counts only when it scrolls the transcript (focus inside it); Space on a button presses it
+// 9. keys: a scroll key counts only when it scrolls the transcript (focus inside it); Space on a button presses it
 const keyCase = (fn) => { const q = load(); q.play(); q.frame(t(FAR)); fn(q); return q.state().following; };
-const helper = (q) => q.col.querySelector('.q-focus-helper');
+const button = (q) => q.col.querySelector('.ft1-play');
 out.keys = {
-  arrow_on_play_button: keyCase((q) => q.key('ArrowDown', helper(q))),
+  arrow_on_play_button: keyCase((q) => q.key('ArrowDown', button(q))),
   pagedown_on_word: keyCase((q) => q.key('PageDown', q.spans[5])),
-  space_on_play_button: keyCase((q) => q.key(' ', helper(q))),
-  arrow_in_charts: keyCase((q) => q.key('ArrowDown', q.charts)),
+  space_on_play_button: keyCase((q) => q.key(' ', button(q))),
+  arrow_beside_it: keyCase((q) => q.key('ArrowDown', q.side)),
   ctrl_arrow_on_word: keyCase((q) => q.key('ArrowDown', q.spans[5], { ctrlKey: true })),
   letter_on_word: keyCase((q) => q.key('a', q.spans[5])),
   body_after_press_in_column: keyCase((q) => { q.press(q.spans[5], 10); q.key('End', q.body); }),
-  body_after_press_in_charts: keyCase((q) => { q.press(q.charts, 10); q.key('End', q.body); }),
+  body_after_press_beside_it: keyCase((q) => { q.press(q.side, 10); q.key('End', q.body); }),
 };
 
-// 12. a press on the column's scrollbar stops following; one on its padding or between turns doesn't
+// 10. a press on the column's scrollbar stops following; one on its padding or between turns doesn't
 out.press = {
   scrollbar: keyCase((q) => q.press(q.col, COL_W + 5)),
   padding: keyCase((q) => q.press(q.col, 6)),
   word: keyCase((q) => q.press(q.spans[5], 6)),
 };
 
-// 13. the stacked (phone) layout never scrolls the transcript, and its scrolls never stop "following"
+// 11. the stacked (phone) layout never scrolls the transcript, and its scrolls never stop "following"
 p = load({ narrow: true });
 p.play();
 p.frame(t(FAR));
 p.col.fire('wheel');
 out.narrow = { scrolls: p.col.scrolls.length, following: p.state().following, pill_hidden: p.pill.hidden };
 
-// 14. timeupdate alone (no animation frames: a hidden tab) still moves the highlight
+// 12. timeupdate alone (no animation frames: a hidden tab) still moves the highlight
 p = load();
 p.audio.paused = false;
 p.audio.currentTime = t(10);
 p.audio.fire('timeupdate');
 out.timeupdate = p.lit();
 
-// 15. a chart that plotly.js draws late still gets its cursor, without waiting for the word to change
-p = load({ ready: [syms[0]] });
-p.seek(t(5));
-const before = p.relayouts.filter((r) => r.sym === syms[1]).length;
-p.isReady[p.ft.plots[syms[1]]] = true;
-p.audio.fire('timeupdate');
-out.late_chart = { before, x: p.last(syms[1]) && p.last(syms[1])['shapes[0].x0'] };
-
-// 16. a scroll with no input behind it (Tab to a button further down, find in page) is the reader's, unless the page
-// is making one itself: its own follow scroll, a chip click's scrollIntoView up to 2.5 s after a seek, or a resize
+// 13. a scroll with no input behind it (Tab to a button further down, find in page) is the reader's, unless the page
+// is making one itself: its own follow scroll, whatever a seek causes in the next 2.5 s, or a resize
 const scrollCase = (fn) => { const q = load(); q.play(); q.frame(t(FAR)); fn(q); return q.state().following; };
 out.scroll_events = {
   later_with_no_input: scrollCase((q) => { q.advance(5000); q.scrollCol(300); }),
@@ -310,7 +287,7 @@ p.advance(5000);
 p.scrollCol(300);
 out.scroll_events.button_shown = !p.pill.hidden;
 
-// 17. a word outside any turn (no data-now): the sync still starts, and the Now line just leaves the label out
+// 14. a word outside any turn (no data-now): the sync still starts, and the Now line just leaves the label out
 p = load({ orphan: true });
 p.seek(t(input.words.length - 1));
 out.orphan = { lit: p.lit(), now: p.nowEl.textContent };

@@ -1,12 +1,12 @@
-"""Step 8 (prototype): the one-chart replay page.
+"""The replay page's one chart, its table and its timeline strip (Step 8; the page itself since Step 9).
 
-uv run pytest tests/test_onechart.py
+uv run pytest tests/test_app.py
 Pure tests check the model the browser gets (every table cell against the moves it comes from, the series against
-app's own midpoint line, the figure's slots); onechart.js's pure helpers run under node and are compared with Python's
+the midpoint steps, the figure's slots); onechart.js's pure helpers run under node and are compared with Python's
 own numbers and formatting, on every real move; User-fixture tests (headless NiceGUI, no browser) check the page's
-hooks, that it only references local assets, and that the current page is still served. The browser half of
-onechart.js (clicks, ticks, following, the strip) runs under node on a fake page, tests/onechart_page.js, built from
-the HTML onechart.py really writes; tools/gate8_check.js is the same check on the live page.
+hooks and that it only references local assets. The browser half of onechart.js (clicks, ticks, following, the strip)
+runs under node on a fake page, tests/onechart_page.js, built from the HTML app.py really writes, with a stand-in for
+sync.js and then together with the real one; tools/gate8_check.js is the same check on the live page.
 """
 import bisect
 import html
@@ -24,12 +24,13 @@ import pytest
 import app
 import config
 import instruments
-import onechart
+from conftest import utc_clock
 from test_app import copy_derived
 
 DATE = config.DATE
 NODE = shutil.which("node")
-JS = Path(onechart.__file__).with_name("onechart.js")
+JS = Path(app.__file__).with_name("onechart.js")
+SYNC = Path(app.__file__).with_name("sync.js")
 needs_node = pytest.mark.skipif(NODE is None, reason="node not installed")
 
 # Runs {name: [args, ...]} through the exported helpers; an argument {"$": key} stands for refs[key] (big arrays go once)
@@ -67,7 +68,7 @@ def real_model():
 
 @pytest.fixture
 def cm(real_model):
-    return onechart.chart_model(real_model)
+    return app.chart_model(real_model)
 
 
 def row(**kw):
@@ -87,7 +88,7 @@ def real_moves(real_model, cm):
 # ---------------------------------------------------------------- the model (pure)
 
 def test_a_plain_cell():
-    c = onechart.cell(row(), "", 1.451)
+    c = app.cell(row(), "", 1.451)
     assert c == {"h": 10, "text": "+1.2", "grey": False, "flag": False, "faint": False,
                  "tip": "+1.0¢ (+1.2 bp) 10 s after the first word. If the word aired up to 1.45 s earlier or later: "
                         "+0.5 to +1.5¢.",
@@ -107,20 +108,20 @@ def test_a_plain_cell():
      "later: the same."),
 ])
 def test_cell_looks(kw, into, want, tip_end):
-    c = onechart.cell(row(**kw), into, 1.451)
+    c = app.cell(row(**kw), into, 1.451)
     assert {k: c[k] for k in want} == want
     assert c["tip"].endswith(tip_end), c["tip"]
 
 
 def test_a_move_without_a_price_is_a_dash():
-    c = onechart.cell(row(reason="no IEX quote"), "", 1.451)
+    c = app.cell(row(reason="no IEX quote"), "", 1.451)
     assert c == {"h": 10, "text": "—", "grey": True, "flag": False, "faint": False, "tip": "no IEX quote", "lo": None,
                  "hi": None}
 
 
 def test_one_minute_reads_as_a_minute():
-    assert "1 min after the first word" in onechart.cell(row(h_s=60), "", 1.451)["tip"]
-    assert "0.30 s earlier" in onechart.cell(row(), "", 0.3)["tip"]  # the page's own uncertainty, 2 decimals
+    assert "1 min after the first word" in app.cell(row(h_s=60), "", 1.451)["tip"]
+    assert "0.30 s earlier" in app.cell(row(), "", 0.3)["tip"]  # the page's own uncertainty, 2 decimals
 
 
 def test_table_cells_are_the_moves_cards_numbers(real_model, cm):
@@ -150,27 +151,26 @@ def test_answers_view_and_constants(real_model, cm):
     m, off = real_model, real_model["offset_ms"]
     assert [a["turn"] for a in cm["answers"]] == [a["turn"] for a in m["answers"]]
     for a, c in zip(m["answers"], cm["answers"]):
-        assert onechart.iso(c["t0"]) == app.xt(a["t0_ns"], off) and onechart.iso(c["end"]) == app.xt(a["end_ns"], off)
+        assert c["t0"] == app.wall(a["t0_ns"], off) and c["end"] == app.wall(a["end_ns"], off)
         assert (c["label"], c["asker"], c["t_start"], c["et"]) == (a["label"], a["asker"], a["t_start"],
                                                                   app.et(a["t0_ns"]))
         # every answer's own view (15 s before its first word to 135 s after) lies inside the series' view
-        assert cm["view"][0] <= c["t0"] - onechart.LEAD_S * 1000 and c["t0"] + onechart.TAIL_S * 1000 <= cm["view"][1]
+        assert cm["view"][0] <= c["t0"] - app.LEAD_S * 1000 and c["t0"] + app.TAIL_S * 1000 <= cm["view"][1]
     assert cm["answers"][5]["et"] == "2:42:23 PM" and cm["answers"][5]["label"] == "Answer 5"
-    assert [onechart.iso(v) for v in cm["on_air"]] == [app.xt(t, off) for t in m["on_air"]]
+    assert cm["on_air"] == [app.wall(t, off) for t in m["on_air"]]
     assert cm["view"][0] == cm["on_air"][0] - 65_000 == cm["t_ref"]
     assert cm["horizons"] == [10, 30, 60, 120] and cm["symbols"] == list(instruments.INSTRUMENTS)
     assert (cm["u_ms"], cm["u_text"]) == (1451, "±1.45 s")
-    assert (cm["cap"], cm["palette"], cm["whiskers"]) == (8, onechart.PALETTE, 4)
+    assert (cm["cap"], cm["palette"], cm["whiskers"]) == (8, app.PALETTE, 4)
     assert (cm["lead_s"], cm["tail_s"], cm["pad"], cm["min_span"], cm["hold_ms"]) == (15, 135, 0.5, 4.0, 5000)
     json.dumps(cm)  # plain values only
 
 
 def test_so_far_is_the_change_since_the_press_conference_began(real_model, cm):
-    """User decision 2026-12-15 (second round). Checked against app's own midpoint line and the moves' own base prices."""
-    began_x = onechart.iso(cm["on_air"][0])
+    """User decision 2026-12-15 (second round). Checked against the midpoint's own steps and the moves' own base prices."""
     for sym, s in real_model["symbols"].items():
-        mid = next(tr for tr in s["figure"]["data"] if tr["name"] == onechart.MIDPOINT)
-        began = mid["y"][bisect.bisect_right(mid["x"], began_x) - 1]
+        mid = s["midpoint"]
+        began = mid["mid"][bisect.bisect_right(mid["t"].tolist(), cm["on_air"][0]) - 1]
         assert len(cm["so_far"][sym]) == 18
         for i, a in enumerate(real_model["answers"]):
             base = s["moves"][a["turn"]][0][0]["base_mid"]
@@ -182,40 +182,41 @@ def test_so_far_is_the_change_since_the_press_conference_began(real_model, cm):
 
 def test_standing_and_clock():
     s = {"t": [0, 10, 10, 20], "mid": [1.0, 2.0, 3.0, 4.0]}
-    assert [onechart.standing(s, v) for v in (-5, 0, 9, 10, 15, 20, 99)] == [1.0, 1.0, 1.0, 3.0, 3.0, 4.0, 4.0]
-    assert onechart.standing({"t": [], "mid": []}, 5) is None
-    assert [onechart.clock(ms) for ms in (0, 43_200_000, 46_799_999, 86_400_000 + 52_200_000)] == [
+    assert [app.standing(s, v) for v in (-5, 0, 9, 10, 15, 20, 99)] == [1.0, 1.0, 1.0, 3.0, 3.0, 4.0, 4.0]
+    assert app.standing({"t": [], "mid": []}, 5) is None
+    assert [app.wall_clock(ms) for ms in (0, 43_200_000, 46_799_999, 86_400_000 + 52_200_000)] == [
         "12:00 AM", "12:00 PM", "12:59 PM", "2:30 PM"]
 
 
 def test_palette_is_eight_distinct_colours():
-    assert len(set(onechart.PALETTE)) == onechart.CAP == 8
-    assert all(re.fullmatch(r"#[0-9a-f]{6}", c) for c in onechart.PALETTE)
+    assert len(set(app.PALETTE)) == app.CAP == 8
+    assert all(re.fullmatch(r"#[0-9a-f]{6}", c) for c in app.PALETTE)
 
 
-def fake_fig(ms, mids):
-    return {"data": [{"name": "IEX ask", "x": [], "y": []},
-                     {"name": onechart.MIDPOINT, "x": [onechart.iso(v) for v in ms], "y": mids}]}
+def steps(ms, mids):
+    return {"t": app.np.array(ms, dtype=app.np.int64), "mid": mids}
 
 
 def test_series_keeps_the_standing_quote_and_reaches_the_end():
-    fig = fake_fig([1000, 2000, 3000, 4000], [81.0, 81.005, 81.01, 81.0])
+    s = steps([1000, 2000, 3000, 4000], [81.0, 81.005, 81.01, 81.0])
     # the quote standing at 2500 (set at 2000) comes first; the last one in view is drawn on to the view's end
-    assert onechart.series(fig, 2500, 3500, 2500) == {"t": [-500, 500, 1000], "mid": [81.005, 81.01, 81.01]}
-    assert onechart.series(fig, 2000, 3000, 2000) == {"t": [0, 1000], "mid": [81.005, 81.01]}  # ends on a quote
-    assert onechart.series(fig, 500, 1500, 0) == {"t": [1000, 1500], "mid": [81.0, 81.0]}  # none standing yet
-    assert onechart.series(fake_fig([], []), 0, 1000, 0) == {"t": [], "mid": []}
+    assert app.series(s, 2500, 3500, 2500) == {"t": [-500, 500, 1000], "mid": [81.005, 81.01, 81.01]}
+    assert app.series(s, 2000, 3000, 2000) == {"t": [0, 1000], "mid": [81.005, 81.01]}  # ends on a quote
+    assert app.series(s, 500, 1500, 0) == {"t": [1000, 1500], "mid": [81.0, 81.0]}  # none standing yet
+    assert app.series(steps([], []), 0, 1000, 0) == {"t": [], "mid": []}
+    # several quotes in one ms: the last of them stands at the view's start
+    assert app.series(steps([1000, 1000, 1500], [1.0, 2.0, 3.0]), 1000, 1500, 0) == {"t": [1000, 1500], "mid": [2.0, 3.0]}
 
 
-def test_series_are_apps_midpoint_line(real_model, cm):
+def test_series_are_the_midpoint_steps_in_view(real_model, cm):
     span = cm["view"][1] - cm["view"][0]
     for sym, s in cm["series"].items():
-        mid = next(tr for tr in real_model["symbols"][sym]["figure"]["data"] if tr["name"] == onechart.MIDPOINT)
-        x = [onechart.iso(v + cm["t_ref"]) for v in s["t"][:-1]]
-        first = bisect.bisect_right(mid["x"], x[0]) - 1  # several quotes can share a ms: the last of them stands
-        assert mid["x"][first:first + len(x)] == x and mid["y"][first:first + len(x)] == s["mid"][:-1]
+        mid = real_model["symbols"][sym]["midpoint"]
+        t, x = mid["t"].tolist(), [v + cm["t_ref"] for v in s["t"][:-1]]
+        first = bisect.bisect_right(t, x[0]) - 1  # several quotes can share a ms: the last of them stands
+        assert t[first:first + len(x)] == x and mid["mid"][first:first + len(x)] == s["mid"][:-1]
         assert s["t"][0] <= 0 < s["t"][1] and s["t"][-1] == span and s["mid"][-1] == s["mid"][-2]
-        assert s["t"] == sorted(s["t"]) and mid["x"][first + len(x)] > onechart.iso(cm["view"][1])  # nothing left out
+        assert s["t"] == sorted(s["t"]) and t[first + len(x)] > cm["view"][1]  # nothing left out
 
 
 @pytest.mark.parametrize("about, want", [
@@ -223,45 +224,46 @@ def test_series_are_apps_midpoint_line(real_model, cm):
     ("Some index: tracks things", "tracks things"), ("No colon here", ""), ("", ""),
 ])
 def test_short_name(about, want):
-    assert onechart.short_name(about) == want
+    assert app.short_name(about) == want
 
 
 def test_figure_contract(real_model, cm):
-    fig = onechart.figure(cm, real_model["answers"])
-    assert [t["line"]["color"] for t in fig["data"]] == onechart.PALETTE
+    fig = app.figure(cm, real_model["answers"])
+    assert [t["line"]["color"] for t in fig["data"]] == app.PALETTE
     for t in fig["data"]:  # empty lines: onechart.js fills them
         assert (t["type"], t["mode"], t["x"], t["y"], t["visible"], t["hoverinfo"]) == (
             "scattergl", "lines", [], [], False, "none")
         assert t["line"]["shape"] == "hv" and t["line"]["width"] == 2
     shapes = fig["layout"]["shapes"]
-    assert onechart.SLOT_SHAPES == 7 and len(shapes) == 7 + len(cm["answers"])
+    assert 3 + app.N_WHISKERS == 7 and len(shapes) == 7 + len(cm["answers"])
     assert all(s["visible"] is False for s in shapes[:7])
+    assert (shapes[0]["y0"], shapes[0]["y1"], shapes[0]["line"]) == (0, 1, {"color": app.INK, "width": 1.5})  # full height, seen
     assert [s["type"] for s in shapes[:7]] == ["line", "rect", "rect", "line", "line", "line", "line"]
     assert all(s["yref"] == "paper" for s in shapes[:3]) and all(s["yref"] == "y" for s in shapes[3:7])
     for s, c in zip(shapes[7:], cm["answers"], strict=True):
-        assert (s["x0"], s["x1"], s["visible"], s["type"]) == (onechart.iso(c["t0"]), onechart.iso(c["end"]), True, "rect")
+        assert (s["x0"], s["x1"], s["visible"], s["type"]) == (app.iso(c["t0"]), app.iso(c["end"]), True, "rect")
     lay = fig["layout"]
-    assert lay["xaxis"]["range"] == [onechart.iso(v) for v in cm["view"]] and lay["xaxis"]["type"] == "date"
+    assert lay["xaxis"]["range"] == [app.iso(v) for v in cm["view"]] and lay["xaxis"]["type"] == "date"
     assert lay["yaxis"]["fixedrange"] is True and lay["showlegend"] is False and lay["hovermode"] == "x"
     assert fig["config"]["doubleClick"] is False and fig["config"]["displayModeBar"] is False
     assert [n["text"] for n in lay["annotations"]] == [a["chip"] for a in real_model["answers"]]
-    assert [n["x"] for n in lay["annotations"]] == [onechart.iso(c["t0"]) for c in cm["answers"]]
+    assert [n["x"] for n in lay["annotations"]] == [app.iso(c["t0"]) for c in cm["answers"]]
 
 
 def test_answer_tags_that_would_overprint_are_left_out(real_model, cm):
     close = [dict(c) for c in cm["answers"][:3]]
     close[1]["t0"] = close[0]["t0"] + 1000  # one second after the first: no room for its tag
-    fig = onechart.figure(dict(cm, answers=close), real_model["answers"][:3])
+    fig = app.figure(dict(cm, answers=close), real_model["answers"][:3])
     assert [n["text"] for n in fig["layout"]["annotations"]] == ["Opening", "2"]
     assert len(fig["layout"]["shapes"]) == 7 + 3  # its band is still there to click
-    strip = onechart.strip_html(dict(cm, answers=close), real_model["answers"][:3])
+    strip = app.strip_html(dict(cm, answers=close), real_model["answers"][:3])
     assert re.findall(r'class="ft1-stag" style="[^"]+">([^<]+)<', strip) == ["Opening", "2"]
     assert strip.count('<rect class="b"') == 3
 
 
 def test_strip_is_the_whole_press_conference(real_model, cm):
     """User decision 2026-12-15 (second round): a band per answer where it aired, a clock label every 5 minutes, and no numbers."""
-    page = onechart.strip_html(cm, real_model["answers"])
+    page = app.strip_html(cm, real_model["answers"])
     v0, v1 = cm["view"]
     at = lambda wall_ms: (wall_ms - v0) / (v1 - v0) * 1000  # noqa: E731
     bands = re.findall(r'<rect class="b" data-i="(\d+)" x="([\d.]+)" y="0" width="([\d.]+)" height="100">'
@@ -274,7 +276,7 @@ def test_strip_is_the_whole_press_conference(real_model, cm):
     assert bands[5][3] == "Answer 5 · 2:42:23 PM ET" and bands[0][1:3] == ("33.36", "218.53")
     tags = re.findall(r'<span class="ft1-stag" style="left:([\d.]+)%">([^<]+)</span>', page)
     assert [text for _, text in tags] == [n["text"] for n in
-                                           onechart.figure(cm, real_model["answers"])["layout"]["annotations"]]
+                                           app.figure(cm, real_model["answers"])["layout"]["annotations"]]
     assert tags[0] == ("3.34", "Opening")
     ticks = re.findall(r'<span style="left:([\d.]+)%">([^<]+)</span>', page)
     assert [text for _, text in ticks] == ["2:30 PM", "2:35 PM", "2:40 PM", "2:45 PM", "2:50 PM", "2:55 PM", "3:00 PM"]
@@ -285,12 +287,12 @@ def test_strip_is_the_whole_press_conference(real_model, cm):
     assert page.count('</rect><g class="ft1-slines"></g><rect class="ft1-swin" x="0" y="1" width="0" height="98"/>'
                       '<line class="ft1-scur" x1="0" x2="0" y1="0" y2="100" visibility="hidden"/></svg>') == 1
     assert not re.search(r"\d bp|[+\u2212]\d", page)  # no numbers to disagree with the chart's
-    head = onechart.side_head_html()
+    head = app.side_head_html()
     assert '<button type="button" class="ft1-follow" hidden>Back to the current word</button>' in head
 
 
 def test_transcript_keeps_what_sync_js_reads(real_model):
-    page = onechart.transcript_html(real_model)
+    page = app.transcript_html(real_model)
     assert len(re.findall(r'<span class="w" data-t="', page)) == 4327
     assert page.count("data-now=") == len(real_model["turns"])  # every turn names itself for the Now line
     cards = re.findall(r'<div class="answer" data-i="(\d+)"><button type="button" class="ft1-play" data-i="(\d+)"', page)
@@ -304,7 +306,7 @@ def test_transcript_keeps_what_sync_js_reads(real_model):
 
 
 def test_table_has_a_row_per_security(cm):
-    page = onechart.table_html(cm)
+    page = app.table_html(cm)
     assert re.findall(r'<div class="ft1-row" data-sym="(\w+)"', page) == cm["symbols"]
     assert page.startswith('<div class="ft1-table" style="--n:4">')
     assert page.count('<input type="checkbox"') == len(cm["symbols"]) and page.count("ft1-sw") == len(cm["symbols"])
@@ -320,21 +322,21 @@ def test_table_has_a_row_per_security(cm):
             'start of the press conference">pointer</span>') in page
     assert "<b>TLT</b><span>long-term US government bonds</span>" in page
     assert 'aria-label="Show HYG on the chart"' in page and page.count("data-pt") == 1
-    bare = onechart.table_html(dict(cm, symbols=["ZZ<Z"]))  # no ABOUT entry: the bare ticker, escaped
+    bare = app.table_html(dict(cm, symbols=["ZZ<Z"]))  # no ABOUT entry: the bare ticker, escaped
     assert '<b>ZZ&lt;Z</b><span></span>' in bare and 'data-sym="ZZ&lt;Z" title=""' in bare
 
 
 def test_script_json_cannot_close_its_script():
-    out = onechart.script_json({"card": "<div></div></script><b>"})
+    out = app.script_json({"card": "<div></div></script><b>"})
     assert "</" not in out and json.loads(out) == {"card": "<div></div></script><b>"}
 
 
 def test_onechart_js_sends_nothing_and_names_no_security():
     """Picking an answer, ticking a box and playback all stay in the browser; the script loops over FT1.symbols."""
-    js = onechart.ONECHART_JS
+    js = app.ONECHART_JS
     for script in (js, app.SYNC_JS):  # review 2026-12-16: sync.js runs on this page too
         assert not re.search(r"\bemit|socket|fetch\(|XMLHttpRequest|WebSocket|sendBeacon|EventSource|http", script)
-    py = Path(onechart.__file__).read_text(encoding="utf-8")
+    py = Path(app.__file__).read_text(encoding="utf-8")
     for sym in {*instruments.INSTRUMENTS, *instruments.ABOUT, "SPY"}:  # nor does the Python that writes the page
         assert not re.search(rf"\b{re.escape(sym)}\b", py), sym
     assert set(re.findall(r"\bP\.(\w+)\(", js)) == {"update", "restyle", "relayout"}
@@ -353,11 +355,11 @@ def test_ten_securities_are_ten_rows_and_eight_lines(tmp_path, monkeypatch, real
             shutil.copy(src / kind.format("TLT"), dst / kind.format(s))
         stats["inputs"] |= {f"{kind}_{s}": stats["inputs"][f"{kind}_TLT"] for kind in ("trades", "quotes")}
     (dst / "bars_stats.json").write_text(json.dumps(stats))
-    cm10 = onechart.chart_model(app.build_model(DATE, {s: "iex_hist" for s in syms}))
+    cm10 = app.chart_model(app.build_model(DATE, {s: "iex_hist" for s in syms}))
     assert cm10["symbols"] == syms and set(cm10["series"]) == set(cm10["moves"]) == set(syms)
-    assert cm10["series"]["Z9"] == onechart.chart_model(real_model)["series"]["TLT"]
-    assert re.findall(r'data-sym="(\w+)"', onechart.table_html(cm10)) == syms
-    assert len(onechart.figure(cm10, real_model["answers"])["data"]) == 8
+    assert cm10["series"]["Z9"] == app.chart_model(real_model)["series"]["TLT"]
+    assert re.findall(r'data-sym="(\w+)"', app.table_html(cm10)) == syms
+    assert len(app.figure(cm10, real_model["answers"])["data"]) == 8
     if NODE:
         assert run({"firstSlots": [[syms, cm10["cap"]]]})["firstSlots"] == [syms[:8]]
 
@@ -461,20 +463,31 @@ def test_clock_and_axis_strings_match_pythons(real_model, cm):
     walls = [c["t0"] for c in cm["answers"]] + cm["view"] + [0, 86_399_999, 43_200_000, 43_199_999]
     out = run({"iso": [[w] for w in walls], "etClock": [[c["t0"]] for c in cm["answers"]]
                + [[0], [43_200_000], [46_800_000 - 1]]})
-    assert out["iso"] == [onechart.iso(w) for w in walls]
+    assert out["iso"] == [app.iso(w) for w in walls]
     assert out["etClock"][:18] == [app.et(a["t0_ns"]) for a in real_model["answers"]]
     assert out["etClock"][18:] == ["12:00:00 AM", "12:00:00 PM", "12:59:59 PM"]
-    assert onechart.iso(onechart.wall(real_model["answers"][5]["t0_ns"], off)) == "2026-09-16T14:42:23.153"
+    assert app.iso(app.wall(real_model["answers"][5]["t0_ns"], off)) == "2026-09-16T14:42:23.153"
     back = run({"parseWall": [[s] for s in out["iso"]] + [["2026-09-16 14:42:23.1534"], ["2026-09-16 14:42"],
                                                           ["2026-09-16"], ["nonsense"]]})["parseWall"]
     assert back[:len(walls)] == walls
     assert back[len(walls):] == [cm["answers"][5]["t0"], 1789569720000, 1789516800000, None]  # NaN arrives as null
 
 
-def test_wall_rounds_as_apps_x_values_do():
-    for ns in (1_789_584_143_153_000_000, 1_789_584_143_153_499_999, 1_789_584_143_153_500_000):
-        assert onechart.iso(onechart.wall(ns, -14_400_000)) == app.xt(ns, -14_400_000)
-    assert onechart.wall(1_789_584_143_153_500_000, 0) == 1_789_584_143_154
+@needs_node
+def test_parse_wall_reads_what_plotly_writes():
+    cases = {
+        "2026-09-16T14:40:05.113": "2026-09-16T14:40:05.113",
+        "2026-09-16 14:40:05.1134": "2026-09-16T14:40:05.113",  # Plotly's own range strings: a space, 4 digits
+        "2026-09-16 14:40:05.1136": "2026-09-16T14:40:05.114",  # rounded, not cut
+        "2026-09-16 14:40:05.9996": "2026-09-16T14:40:06.000",
+        "2026-09-16 14:40:05.1": "2026-09-16T14:40:05.100",
+        "2026-09-16 14:40:05": "2026-09-16T14:40:05.000",
+        "2026-09-16 14:40": "2026-09-16T14:40:00.000",
+        "2026-09-16": "2026-09-16T00:00:00.000",
+    }
+    ms = run({"parseWall": [[k] for k in cases]})["parseWall"]
+    assert run({"iso": [[m] for m in ms]})["iso"] == list(cases.values())
+    assert run({"parseWall": [["not a date"], [None]]})["parseWall"] == [None, None]  # NaN serialises as null
 
 
 @needs_node
@@ -525,7 +538,7 @@ def test_follow_range():
 @needs_node
 def test_strip_x_is_where_python_put_the_bands(real_model, cm):
     v0, v1 = cm["view"]
-    xs = [float(x) for x in re.findall(r'data-i="\d+" x="([\d.]+)"', onechart.strip_html(cm, real_model["answers"]))]
+    xs = [float(x) for x in re.findall(r'data-i="\d+" x="([\d.]+)"', app.strip_html(cm, real_model["answers"]))]
     out = run({"stripX": [[c["t0"], v0, v1, 1000] for c in cm["answers"]] + [[v0, v0, v1, 1000], [v1, v0, v1, 1000]]})
     assert out["stripX"] == xs + [0, 1000]
 
@@ -547,38 +560,37 @@ def head_json(head, name):
 
 
 @pytest.mark.anyio
-async def test_next_is_served_beside_the_current_page(user, real_model, cm):
+async def test_the_page_is_served_at_the_root(user, real_model, cm):
     app.setup(DATE)
-    onechart.setup(DATE)
-    await user.open("/next")
+    await user.open("/")
     plots = user.find(marker="plot").elements
     assert len(plots) == 1  # ONE chart
     plot = plots.pop()
-    assert len(plot.figure["data"]) == onechart.CAP
+    assert len(plot.figure["data"]) == app.CAP
     head = user.client.head_html
     ft1 = head_json(head, "FT1")
     assert ft1.pop("plot") == plot.id and ft1 == json.loads(json.dumps(cm))
-    ft = head_json(head, "FT")  # sync.js: the highlight and the following, but no charts of its own
-    assert ft["plots"] == {} and ft["audio"] == user.find(marker="audio").elements.pop().id
+    ft = head_json(head, "FT")
+    assert ft["audio"] == user.find(marker="audio").elements.pop().id
     assert ft["now"] == user.find(marker="now").elements.pop().id and ft["narrow"] == app.NARROW
     assert (ft["air_t0_ms"], ft["et_offset_ms"]) == (real_model["air0_ns"] // 10**6, real_model["offset_ms"])
     order = [head.index("window.FT = "), head.index("window.FT1 = "), head.index(f"<script>{app.SYNC_JS}</script>"),
-             head.index(f"<script>{onechart.ONECHART_JS}</script>")]
+             head.index(f"<script>{app.ONECHART_JS}</script>")]
     assert order == sorted(order)
     now = user.find(marker="now").elements.pop().content
-    assert '<span class="ft-now">' in now and '<span class="ft1-now">' in now and ".ft-now{display:none}" in onechart.CSS
+    assert '<span class="ft-now">' in now and '<span class="ft1-now">' in now and ".ft-now{display:none}" in app.CSS
     strip = user.find(marker="strip").elements.pop().content  # the timeline, then the chart's title
-    assert strip == onechart.strip_html(cm, real_model["answers"]) + onechart.side_head_html()
+    assert strip == app.strip_html(cm, real_model["answers"]) + app.side_head_html()
     await user.should_see("Not investment advice")
-    await user.open("/")  # the current page is untouched
-    assert len(user.find(marker="plot-TLT").elements) == 1
+    # Step 9: the prototype's address is gone, and so is its link to the page this one replaced
+    assert (await user.http_client.get("/next")).status_code == 404
+    assert "Current page" not in (await user.http_client.get("/")).text
 
 
 @pytest.mark.anyio
-async def test_next_references_only_local_assets(user, real_model):
+async def test_the_page_fetches_nothing_from_elsewhere(user, real_model):
     app.setup(DATE)
-    onechart.setup(DATE)
-    page = (await user.http_client.get("/next")).text
+    page = (await user.http_client.get("/")).text
     remote = ("http://", "https://", "//")
     assert '&lt;a href=\\"' in page  # the elements travel as escaped text in a script: read them as the browser will
     shown = html.unescape(page).replace('\\"', '"')
@@ -591,37 +603,38 @@ async def test_next_references_only_local_assets(user, real_model):
     assert {u for u in hrefs if u.startswith(remote)} == links
     stray = set(re.findall(r"https?://[^\s\"'<>)\\]+", page)) - links
     assert not stray, stray
-    assert app.IEX_LINE in page and onechart.CHART_LABEL in page and app.AUDIO_URL in page
-    assert onechart.CHART_LABEL == "IEX-only prices: IEX quote midpoint (lines)"  # Gate 7 (user decision 2026-12-16)
+    assert app.IEX_LINE in page and app.CHART_LABEL in page and app.AUDIO_URL in page
+    assert app.CHART_LABEL == "IEX-only prices: IEX quote midpoint (lines)"  # Gate 7 (user decision 2026-12-16)
     assert "How to read this page" in page and "Not investment advice" in page
 
 
 # ---------------------------------------------------------------- onechart.js's browser half, on a fake page (node)
 
 PAGE = Path(__file__).with_name("onechart_page.js")
-iso = onechart.iso
+iso = app.iso
 CURSOR = ["shapes[0].x0", "shapes[0].x1", "shapes[0].visible"]  # a relayout that only moves the word's line
 
 
 def page_html(m, cm):
-    """The page's elements in the order onechart.root lays them out (NiceGUI's own wrappers left out)."""
-    return ('<div class="ft-page"><div class="ft-top"><span class="ft-now">Now: —</span><span class="ft1-now"></span>'
+    """The page's elements in the order app.root lays them out (of NiceGUI's own wrappers, only the Now line's, whose
+    id sync.js looks up)."""
+    return ('<div class="ft-page"><div class="ft-top" id="c6"><span class="ft-now">Now: —</span><span class="ft1-now"></span>'
             '<button type="button" class="ft1-help">How to read this</button></div><div class="ft-grid">'
-            f'<div class="ft-col">{onechart.transcript_html(m)}</div><div class="ft-col ft1-side">'
-            f'{onechart.strip_html(cm, m["answers"])}{onechart.side_head_html()}<div class="ft1-chart"></div>'
-            f'{onechart.side_foot_html(m, cm, DATE)}</div></div>{onechart.help_html(m)}</div>')
+            f'<div class="ft-col">{app.transcript_html(m)}</div><div class="ft-col ft1-side">'
+            f'{app.strip_html(cm, m["answers"])}{app.side_head_html()}<div class="ft1-chart"></div>'
+            f'{app.side_foot_html(m, cm, DATE)}</div></div>{app.help_html(m)}</div>')
 
 
-def play(m, cm, steps, narrow=False, late=False, plot_px=600, zero="answer"):
-    """Load onechart.js into the fake page and play the steps: [0] is the page as it opened, then one snapshot after
+def play(m, cm, steps, narrow=False, late=False, plot_px=600, zero="answer", sync=False, at=0):
+    """Load onechart.js (with the real sync.js if `sync`) into the fake page and play the steps: [0] is the page as it opened, then one snapshot after
     each step. The lines are measured from each answer's first word unless `zero` says otherwise (None: the model's
     own default, the start of the press conference)."""
     cm = cm if zero is None else dict(cm, zero=zero)
-    stdin = {"ft": {"air_t0_ms": m["air0_ns"] // 10**6, "et_offset_ms": m["offset_ms"], "audio": 5,
-                    "narrow": app.NARROW},
-             "ft1": dict(cm, plot=7), "html": page_html(m, cm), "figure": onechart.figure(cm, m["answers"]),
-             "narrow": narrow, "late": late, "plot_px": plot_px, "steps": steps}
-    r = subprocess.run([NODE, str(PAGE), str(JS)], input=json.dumps(stdin), capture_output=True, text=True,
+    stdin = {"ft": {"air_t0_ms": m["air0_ns"] // 10**6, "et_offset_ms": m["offset_ms"], "audio": 5, "now": 6,
+                    "u_text": cm["u_text"], "narrow": app.NARROW},
+             "ft1": dict(cm, plot=7), "html": page_html(m, cm), "figure": app.figure(cm, m["answers"]),
+             "narrow": narrow, "late": late, "at": at, "plot_px": plot_px, "steps": steps}
+    r = subprocess.run([NODE, str(PAGE), str(JS), *([str(SYNC)] if sync else [])], input=json.dumps(stdin), capture_output=True, text=True,
                        encoding="utf-8", timeout=120)
     assert r.returncode == 0, r.stderr[-3000:]
     out = json.loads(r.stdout)
@@ -649,7 +662,7 @@ def audio_t(m, wall):
 
 def spoken(m, t):
     """The wall-clock ms of the word highlighted at audio time t: the last one that has started."""
-    ts = [float(v) for v in re.findall(r'<span class="w" data-t="([\d.]+)"', onechart.transcript_html(m))]
+    ts = [float(v) for v in re.findall(r'<span class="w" data-t="([\d.]+)"', app.transcript_html(m))]
     return m["air0_ns"] // 10**6 + math.floor(ts[bisect.bisect_right(ts, t) - 1] * 1000 + 0.5) + m["offset_ms"]
 
 
@@ -702,10 +715,10 @@ def test_page_opens_on_the_opening_statement(real_model, cm):
         assert s["data"][k] == {"visible": True, "n": len(cm["series"][sym]["t"]), "opacity": 1, "width": 2}
         r = s["rows"][sym]
         assert (r["on"], r["checked"], r["focus"], r["sw"], r["sf"], r["pt"]) == (True, True, False,
-                                                                                 onechart.PALETTE[k], "0.0", "–")
+                                                                                 app.PALETTE[k], "0.0", "–")
         assert r["hz"] == {str(c["h"]): [c["text"], look(c)] for c in cm["moves"][sym][0]}
     assert [d["visible"] for d in s["data"][6:]] == [False, False]
-    assert [p[:5] for p in s["strip"]["paths"]] == [[sym, onechart.PALETTE[k], 1, "path", True]
+    assert [p[:5] for p in s["strip"]["paths"]] == [[sym, app.PALETTE[k], 1, "path", True]
                                                    for k, sym in enumerate(syms)]
     assert all(p[5] > 1000 for p in s["strip"]["paths"])  # a real line, not a stub
     lo, hi = home(cm, 0)
@@ -714,7 +727,6 @@ def test_page_opens_on_the_opening_statement(real_model, cm):
     assert s["selected"] == [0] and s["detail"] == {"hidden": True, "sym": None, "text": ""}
     assert s["notes"] == {"cap": True, "audio": True} and s["audio"] == {"t": 0, "plays": 0, "paused": True}
     assert [c["call"] for c in s["calls"]] == ["update"]  # one draw
-    assert s["observed"] == [{"col": True, "opts": {"subtree": True, "attributes": True, "attributeFilter": ["class"]}}]
     assert s["words"] == 4327
 
 
@@ -759,14 +771,14 @@ def test_ticking_on_the_page(real_model, cm, zero):
                                                         "sf": 0, "pt": "–", "hz": 0}
     assert s[1]["rows"]["IEF"]["hz"]["120"][0] == cm["moves"]["IEF"][0][3]["text"]  # its numbers stay in the table
     assert [d["visible"] for d in s[1]["data"]] == [True, False, True, True, True, True, False, False]
-    assert s[1]["rows"]["SHY"]["sw"] == onechart.PALETTE[2]  # the others keep their colours
-    assert [p[:2] for p in s[1]["strip"]["paths"]] == [["TLT", onechart.PALETTE[0]]] + [
-        [sym, onechart.PALETTE[k + 2]] for k, sym in enumerate(rest[:4])]
+    assert s[1]["rows"]["SHY"]["sw"] == app.PALETTE[2]  # the others keep their colours
+    assert [p[:2] for p in s[1]["strip"]["paths"]] == [["TLT", app.PALETTE[0]]] + [
+        [sym, app.PALETTE[k + 2]] for k, sym in enumerate(rest[:4])]
     assert s[2]["state"]["slots"] == [None, None] + rest and s[2]["strip"]["paths"][0][0] == "SHY"
     assert s[3]["state"]["slots"] == ["IEF", None] + rest  # the LOWEST free colour: TLT's old blue
-    assert s[3]["rows"]["IEF"]["sw"] == onechart.PALETTE[0] and s[3]["rows"]["IEF"]["checked"] is True
-    assert s[4]["state"]["slots"] == ["IEF", "TLT"] + rest and s[4]["rows"]["TLT"]["sw"] == onechart.PALETTE[1]
-    assert [p[:2] for p in s[4]["strip"]["paths"]][:2] == [["IEF", onechart.PALETTE[0]], ["TLT", onechart.PALETTE[1]]]
+    assert s[3]["rows"]["IEF"]["sw"] == app.PALETTE[0] and s[3]["rows"]["IEF"]["checked"] is True
+    assert s[4]["state"]["slots"] == ["IEF", "TLT"] + rest and s[4]["rows"]["TLT"]["sw"] == app.PALETTE[1]
+    assert [p[:2] for p in s[4]["strip"]["paths"]][:2] == [["IEF", app.PALETTE[0]], ["TLT", app.PALETTE[1]]]
     assert [d["visible"] for d in s[4]["data"]] == [True] * 6 + [False] * 2
     assert all(n["cap"] for n in (v["notes"] for v in s))  # never near the cap
     assert s[5]["state"]["focus"] == "SHY" and s[5]["detail"]["sym"] == "SHY"
@@ -791,7 +803,7 @@ def test_a_ninth_security_is_refused_with_a_note(real_model, cm, zero):
     assert s[1]["notes"]["cap"] is False and s[1]["rows"]["Z8"] | {"hz": 0} == s[0]["rows"]["Z8"] | {"hz": 0}
     assert s[1]["state"]["slots"] == first8 and s[1]["calls"] == []  # refused: nothing redrawn, the box unticked again
     assert s[2]["notes"]["cap"] is True and s[2]["state"]["slots"] == [None] + first8[1:]
-    assert s[3]["state"]["slots"] == ["Z8"] + first8[1:] and s[3]["rows"]["Z8"]["sw"] == onechart.PALETTE[0]
+    assert s[3]["state"]["slots"] == ["Z8"] + first8[1:] and s[3]["rows"]["Z8"]["sw"] == app.PALETTE[0]
     assert s[4]["notes"]["cap"] is False and s[4]["state"]["focus"] is None and s[4]["calls"] == []  # a name, when full
     assert s[5]["state"]["focus"] == "Z3"
 
@@ -808,7 +820,7 @@ def test_clicking_a_name_on_the_page(real_model, cm):
         assert v["detail"] == {"hidden": False, "sym": "SHY", "text": card_text(cm["cards"]["SHY"][5])}
         for w, c in zip(v["shapes"][3:], cells, strict=True):  # its range at each horizon, in its own colour
             assert w == {"visible": True, "x0": iso(t0 + c["h"] * 1000), "x1": iso(t0 + c["h"] * 1000),
-                         "y0": c["lo"], "y1": c["hi"], "color": onechart.PALETTE[2]}
+                         "y0": c["lo"], "y1": c["hi"], "color": app.PALETTE[2]}
     assert [(d["opacity"], d["width"]) for d in s[3]["data"][:6]] == [(0.25, 2)] * 5 + [(1, 3)]  # pointed at: HYG
     assert s[3]["strip"]["paths"][5][2] == 1 and s[3]["strip"]["paths"][2][2] == 0.25
     assert [c["call"] for c in s[3]["calls"]] == ["restyle"] and s[3]["shapes"][3:] == s[2]["shapes"][3:]
@@ -816,7 +828,7 @@ def test_clicking_a_name_on_the_page(real_model, cm):
     assert [(d["opacity"], d["width"]) for d in s[5]["data"][:6]] == [(1, 2)] * 6
     assert not any(w["visible"] for w in s[5]["shapes"][3:]) and not s[5]["rows"]["SHY"]["focus"]
     assert s[7]["state"]["slots"][4] == "LQD" and s[7]["state"]["focus"] == "LQD"  # a name ticks its own box
-    assert s[7]["rows"]["LQD"]["checked"] and s[7]["shapes"][3]["color"] == onechart.PALETTE[4]
+    assert s[7]["rows"]["LQD"]["checked"] and s[7]["shapes"][3]["color"] == app.PALETTE[4]
 
 
 @needs_node
@@ -950,7 +962,7 @@ def test_chart_clicks_and_the_pointer(real_model, cm):
     def at(wall):
         out = {}
         for sym in cm["symbols"]:
-            price = onechart.standing(cm["series"][sym], wall - cm["t_ref"])
+            price = app.standing(cm["series"][sym], wall - cm["t_ref"])
             out[sym] = app.signed((price / cm["base"][sym][6] - 1) * 1e4)
         return out
     assert s[7]["pt_head"] == "at +30 s" and {k: r["pt"] for k, r in s[7]["rows"].items()} == at(a6["t0"] + 30_000)
@@ -1009,8 +1021,8 @@ def test_a_security_with_gaps_on_the_page(real_model, cm):
                                 ["probe", [iso(a["t0"]), iso(a["t0"] + 120_000)]]])
     assert s[1]["rows"]["TLT"]["sf"] == "—" and s[1]["rows"]["IEF"]["sf"] == app.signed(cm["so_far"]["IEF"][5])
     assert s[1]["data"][0]["visible"] is True and s[1]["state"]["lines"] == cm["symbols"]
-    at0 = onechart.standing(cm["series"]["TLT"], a["t0"] - cm["t_ref"])
-    later = onechart.standing(cm["series"]["TLT"], a["t0"] + 120_000 - cm["t_ref"])
+    at0 = app.standing(cm["series"]["TLT"], a["t0"] - cm["t_ref"])
+    later = app.standing(cm["series"]["TLT"], a["t0"] + 120_000 - cm["t_ref"])
     assert s[3]["extra"]["lines"]["TLT"] == pytest.approx([0, (later / at0 - 1) * 1e4], abs=0.0051)
     kept = [c for c in cells[5] if c["lo"] is not None]
     assert [c["h"] for c in kept] == [10, 60, 120]
@@ -1028,7 +1040,7 @@ def test_the_strip_lines_on_the_page(real_model, cm):
         ys = {}
         for sym in syms:
             se = cm["series"][sym]
-            began = onechart.standing(se, cm["on_air"][0] - cm["t_ref"])
+            began = app.standing(se, cm["on_air"][0] - cm["t_ref"])
             ys[sym] = run({"rebase": [[se["mid"], began]]})["rebase"][0]
         lo = min(0, *(min(y) for y in ys.values()))
         hi = max(0, *(max(y) for y in ys.values()))
@@ -1049,6 +1061,87 @@ def test_the_page_waits_for_the_chart(real_model, cm):
     # it looked three times: not mounted, mounted but not drawn yet (no _fullLayout), drawn
     assert s[0]["asked"] == 3 and s[0]["state"]["i"] == 0 and s[0]["x"] == [iso(v) for v in home(cm, 0)]
     assert s[1]["state"]["i"] == 2 and s[1]["audio"]["plays"] == 1
+
+
+@needs_node
+def test_every_play_button_seeks_then_plays(real_model, cm):
+    """Gate 6a-1: each of the 18 starts its own answer, and play() comes after the seek, so nothing of the old spot is
+    heard (tools/gate6a_check.js times it live)."""
+    s = play(real_model, cm, [["play", i] for i in range(18)])
+    for i, a in enumerate(real_model["answers"]):
+        assert s[i + 1]["audio"] == {"t": a["t_start"], "plays": i + 1, "paused": False}, i
+        assert s[i + 1]["played_from"] == a["t_start"] and s[i + 1]["state"]["i"] == i and s[i + 1]["selected"] == [i]
+
+
+# ---------------------------------------------------------------- sync.js and onechart.js together, as on the page
+
+def assert_agree(m, cm, s, t):
+    """Everything that shows the word, at audio time t, shows the same one: sync.js's highlight and Now line,
+    onechart.js's Now line, the chart's cursor and the strip's. Returns the word's wall-clock ms."""
+    w = spoken(m, t)
+    wall_s = (w - m["offset_ms"] - m["air0_ns"] // 10**6) / 1000
+    assert len(s["sync"]["lit"]) == 1 and float(s["sync"]["lit"][0]) == pytest.approx(wall_s, abs=1e-6)
+    label = re.fullmatch(r"Now: (?:(.*) · )?(\S+ [AP]M) ET ±1\.45 s · (\S+) UTC", s["sync"]["now"])
+    assert label[2] == clock_s(w) and label[3] == utc_clock((w - m["offset_ms"]) * 10**6)
+    assert s["now"] == f"{label[1]} · {clock_s(w)} ET"  # onechart.js's short one: the same turn, the same time
+    assert s["state"]["cursor"] == w
+    cursor = s["shapes"][0]
+    assert (cursor["visible"], cursor["x0"], cursor["x1"]) == (True, iso(w), iso(w))
+    assert s["strip"]["cur"][:2] == pytest.approx([sx(cm, w)] * 2, abs=0.0051) and s["strip"]["cur"][2] == "visible"
+    assert s["sync"]["in_view"] is True  # and the transcript has scrolled to it
+    return w
+
+
+@needs_node
+@both_zeros
+def test_the_two_scripts_together_follow_the_audio(real_model, cm, zero):
+    """Step 9: only the audio is moved here. A seek, playback frame by frame, and a play button each move the
+    highlight, both Now lines, the chart's cursor, the strip's cursor and the chart that follows, all to one word."""
+    m, a7, a8 = real_model, real_model["answers"][7], real_model["answers"][8]
+    steps = [["seek", a7["t_start"]], ["seek", a7["t_start"] + 20], ["play", 8], ["frame", a8["t_start"] + 0.01],
+             ["frame", a8["t_start"] + 1.5], ["frame", a8["t_start"] + 3.0], ["pause"], ["seek", 1.0],
+             ["seek", a7["t_start"] + 5]]
+    s = play(m, cm, steps, zero=zero, sync=True)
+    assert s[0]["sync"] == {"lit": [], "now": "Now: —", "in_view": None} and s[0]["now"] == ""
+    for k, t in ((1, a7["t_start"]), (2, a7["t_start"] + 20), (3, a8["t_start"]), (5, a8["t_start"] + 1.5),
+                 (6, a8["t_start"] + 3.0), (9, a7["t_start"] + 5)):
+        w = assert_agree(m, cm, s[k], t)
+        i = 7 if k in (1, 2, 9) else 8
+        assert s[k]["state"]["i"] == i and s[k]["state"]["follow"] is True and s[k]["what"].startswith(f"Answer {i}"), k
+        assert s[k]["state"]["range"][0] <= w <= s[k]["state"]["range"][1] and s[k]["selected"] == [i]
+        assert s[k]["sync"]["now"].startswith(f"Now: Answer {i} · ")
+    assert s[1]["state"]["cursor"] == cm["answers"][7]["t0"]  # the answer's own first word, to the ms
+    assert s[4]["calls"] == [] and s[4]["sync"] == s[3]["sync"]  # a frame inside the same word: nothing is redrawn
+    assert s[7]["calls"] == [] and s[7]["state"] == s[6]["state"]  # nor on pause
+    assert [c["keys"] for c in s[2]["calls"]] == [CURSOR]  # one word, one relayout
+    # back before the first word: no highlight, no cursors, and the chart that follows is on the opening statement
+    assert s[8]["sync"] == {"lit": [], "now": "Now: —", "in_view": None} and s[8]["now"] == ""
+    assert s[8]["state"]["cursor"] is None and s[8]["shapes"][0]["visible"] is False
+    assert s[8]["strip"]["cur"][2] == "hidden" and s[8]["state"]["i"] == 0
+
+
+@needs_node
+def test_the_two_scripts_together_on_a_long_answer_and_a_zoom(real_model, cm):
+    m, t0, a0 = real_model, real_model["answers"][0]["t_start"], cm["answers"][0]["t0"]
+    s = play(m, cm, [["play", 0], ["frame", t0 + 134], ["frame", t0 + 136], ["zoom", a0, a0 + 30_000],
+                     ["frame", t0 + 200]], sync=True)
+    assert s[2]["state"]["range"] == home(cm, 0)
+    w = assert_agree(m, cm, s[3], t0 + 136)
+    assert s[3]["state"]["range"] == [w - 15_000, w + 135_000]  # playback turned the page
+    assert_agree(m, cm, s[5], t0 + 200)  # a reader's zoom stays put; the word's lines move on without it
+    assert s[5]["state"]["range"] == [a0, a0 + 30_000] and s[5]["state"]["follow"] is False
+
+
+@needs_node
+@pytest.mark.parametrize("sync", [False, True])
+def test_a_chart_drawn_late_starts_on_the_word_already_playing(real_model, cm, sync):
+    """The chart appears long after sync.js starts (plotly.js is 1 MB), so the word's event can be over by then: it
+    asks for the word once."""
+    t = real_model["answers"][5]["t_start"] + 10
+    s = play(real_model, cm, [], late=True, sync=sync, at=t)[0]
+    w = assert_agree(real_model, cm, s, t) if sync else spoken(real_model, t)
+    assert s["asked"] == 3 and s["state"]["cursor"] == w and s["state"]["i"] == 5 and s["state"]["follow"] is True
+    assert s["shapes"][0]["x0"] == iso(w) and s["now"] == f"Answer 5 · {clock_s(w)} ET"
 
 
 @needs_node
@@ -1080,13 +1173,13 @@ def test_tick_labels_on_a_narrow_chart(real_model, cm):
 
 def test_zero_is_the_start_of_the_press_conference_by_default(cm):
     """User decision 2026-12-16: a switch, and it opens on the start of the press conference."""
-    assert onechart.ZERO == "start" == cm["zero"] and list(onechart.ZEROS) == ["start", "answer"]
-    assert cm["began_et"] == "2:30:35 PM" == cm["answers"][0]["et"] and cm["zeros"] == onechart.ZEROS  # one instant
-    head = onechart.side_head_html()
+    assert app.ZERO == "start" == cm["zero"] and list(app.ZEROS) == ["start", "answer"]
+    assert cm["began_et"] == "2:30:35 PM" == cm["answers"][0]["et"] and cm["zeros"] == app.ZEROS  # one instant
+    head = app.side_head_html()
     assert ('<span>Zero at</span><button type="button" data-zero="start" class="on" aria-pressed="true">the start of '
             'the press conference</button><button type="button" data-zero="answer" class="" aria-pressed="false">this '
             'answer&#x27;s first word</button></div><div class="ft1-sub"></div>') in head
-    other = onechart.side_head_html("answer")
+    other = app.side_head_html("answer")
     assert 'data-zero="answer" class="on" aria-pressed="true"' in other
     assert 'data-zero="start" class="" aria-pressed="false"' in other
 
@@ -1135,8 +1228,8 @@ def test_the_zero_switch_on_the_page(real_model, cm):
     m, a = real_model, cm["answers"][12]
     t0, cells = a["t0"], cm["moves"]["TLT"][12]
     se, first = cm["series"]["TLT"], cm["base"]["TLT"][12]
-    began = onechart.standing(se, cm["on_air"][0] - cm["t_ref"])
-    at30 = onechart.standing(se, t0 + 30_000 - cm["t_ref"])
+    began = app.standing(se, cm["on_air"][0] - cm["t_ref"])
+    at30 = app.standing(se, t0 + 30_000 - cm["t_ref"])
     probe = ["probe", [iso(t0), iso(t0 + 120_000)]]
     steps = [["api", "select", [12, False]], ["name", "TLT"], probe, ["zero", "answer"], probe, ["zero", "answer"],
              ["zero_label"], ["api", "zero", ["middle"]], ["move", t0 + 30_000], ["zero", "start"],
@@ -1220,8 +1313,8 @@ def test_the_pointer_column_keeps_up_with_the_chart(real_model, cm):
         out = {}
         for sym in cm["symbols"]:
             se = cm["series"][sym]
-            base = cm["base"][sym][i] if zero == "answer" else onechart.standing(se, cm["on_air"][0] - cm["t_ref"])
-            out[sym] = app.signed((onechart.standing(se, wall - cm["t_ref"]) / base - 1) * 1e4)
+            base = cm["base"][sym][i] if zero == "answer" else app.standing(se, cm["on_air"][0] - cm["t_ref"])
+            out[sym] = app.signed((app.standing(se, wall - cm["t_ref"]) / base - 1) * 1e4)
         return out
     steps = [["api", "select", [5, False]], ["move", a5["t0"] + 30_000], ["api", "select", [6, False]],
              ["zero", "start"], ["zoom", a6["t0"], a6["t0"] + 75_000], ["word", audio_t(m, ans[9]["t0"] + 2000)],
@@ -1333,7 +1426,7 @@ def test_small_things_the_review_found_untested(real_model, cm):
 
 def test_the_words_the_review_corrected(real_model, cm):
     """Review 2026-12-16: each of these said something the page doesn't do."""
-    foot = onechart.side_foot_html(real_model, cm, DATE)
+    foot = app.side_foot_html(real_model, cm, DATE)
     legend = re.search(r'data-legend>(.*?)</div>', foot).group(1)
     # 50 could-be-zero cells are amber (a flag wins) and 46 grey ones are exactly zero: grey is not "could be zero"
     assert "Grey: no change, or small enough that it could be zero given our timing." in legend
@@ -1344,7 +1437,7 @@ def test_the_words_the_review_corrected(real_model, cm):
     assert "The time axis counts from this answer's first word." in html.unescape(key)  # it shows no clock times
     assert "its clock times are ET, as aired." in key and "Times are ET" not in key
     assert "The timeline on top is the whole press conference" in key
-    helped = html.unescape(onechart.help_html(real_model))
+    helped = html.unescape(app.help_html(real_model))
     # the band is 2.9 s wide and half the lines step inside it: "so far" is the height at its middle
     assert 'a line\'s height at the answer\'s first word (the middle of the dark band) is "so far"' in helped
     assert "crosses the dark strip" not in helped and "The strip on top" not in helped

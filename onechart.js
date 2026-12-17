@@ -1,17 +1,20 @@
-// Step 8 (prototype): the one-chart replay page. onechart.py inlines this file into the page head, after window.FT1
-// (the model: answers, each security's midpoint steps, the table's cells) and after sync.js.
+// The replay page's one chart, its table and its timeline strip (Step 8). app.py inlines this file into the page head,
+// after window.FT1 (the model: answers, each security's midpoint steps, the table's cells) and after sync.js.
 //
 // One chart holds every ticked security as its change, in basis points, since a zero the reader picks ("Zero at").
 // The start of the press conference (the default: user decision 2026-12-16): nothing jumps from one answer to the
 // next, a line's height at an answer's first word is its "so far", and what it does from there is the table's number.
 // Or the first word of the answer shown: a line's height h seconds on is the table's number for h itself. The view is
-// ONE answer either way. A thin strip above it is the whole press conference (no numbers: for finding your way). The chart follows the audio to the answer on air until the reader zooms by hand;
-// "Back to the current word" follows again. Ticking a box, clicking a name and pointing at the chart all happen here,
-// so nothing goes to the server. User decisions (2026-12-15): a colour is handed out when a box is ticked (the lowest
-// free one) and kept until it is unticked; at most FT1.cap lines. (Later that day): the strip, following, "so far".
+// ONE answer either way. A thin strip above it is the whole press conference (no numbers: for finding your way). The
+// chart follows the audio to the answer on air until the reader zooms by hand; "Back to the current word" follows
+// again. Ticking a box, clicking a name and pointing at the chart all happen here, so nothing goes to the server. User
+// decisions (2026-12-15): a colour is handed out when a box is ticked (the lowest free one) and kept until it is
+// unticked; at most FT1.cap lines. (Later that day): the strip, following, "so far".
 //
-// sync.js still owns the word highlight, its own Now line and the transcript's following. This file watches for the
-// highlighted word and moves the chart's cursor (shapes[0]) and the strip's to it.
+// sync.js owns the word highlight, its own Now line and the transcript's following, and announces each change of the
+// highlighted word with a 'fedtape:word' event (its header says why an event). This file moves the chart's cursor
+// (shapes[0]) and the strip's to that word. The chart is drawn long after sync.js starts, so the word at that moment is
+// asked for once, with FT_sync.word().
 //
 // The pure helpers at the top are exported for tests/test_onechart.py (run under node).
 (function () {
@@ -129,12 +132,13 @@
     return -1;
   }
 
-  // A Plotly x value: wall-clock ms as the naive ISO string onechart.iso and app.xts write.
+  // A Plotly x value: wall-clock ms as the naive ISO string app.iso writes.
   function iso(wall) {
     return new Date(wall).toISOString().slice(0, 23);
   }
 
-  // A date-axis value back to wall-clock ms (Plotly rewrites ranges as "YYYY-MM-DD HH:MM:SS.ssss"); as sync.js's.
+  // A date-axis value back to wall-clock ms. Plotly rewrites ranges as "YYYY-MM-DD HH:MM:SS.ssss" and trims trailing
+  // zeros, so parse by hand rather than trust Date.parse with a space or a 4-digit fraction.
   function parseWall(s) {
     const m = /^(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d)(?::(\d\d)(?::(\d\d)(\.\d+)?)?)?)?$/.exec(String(s).trim());
     if (!m) return NaN;
@@ -192,7 +196,7 @@
     return [cur - w / 10, cur - w / 10 + w];
   }
 
-  // A time as an x in the strip's own units (0 to `width` across [v0, v1]), to 2 decimals; as onechart.strip_html's.
+  // A time as an x in the strip's own units (0 to `width` across [v0, v1]), to 2 decimals; as app.strip_html's.
   function stripX(wall, v0, v1, width) {
     return Math.round((wall - v0) / (v1 - v0) * width * 100) / 100;
   }
@@ -224,8 +228,8 @@
   // ------------------------------------------------------------------ the page
 
   const M = window.FT1, F = window.FT;
-  const WHISKER0 = 3;  // shapes[3..]: the clicked security's range at each horizon (onechart.SLOT_SHAPES)
-  const SW = 1000, SH = 100;  // the strip's units (onechart.STRIP_W, STRIP_H)
+  const WHISKER0 = 3;  // shapes[3..]: the clicked security's range at each horizon (app.figure's slots)
+  const SW = 1000, SH = 100;  // the strip's units (app.STRIP_W, STRIP_H)
   const LABEL_CHAR = 7, LABEL_GAP = 3;  // a 12 px tick label's width a character, and the least gap between two
   const S = {}, row = {};  // per security: its series (wall ms, x strings, prices) and its table row's elements
   // i: the answer shown. follow: the chart goes where the audio goes. hold: the answer last picked by hand.
@@ -521,12 +525,11 @@
     return st.i === 0 && st.range[0] === h[0] && st.range[1] === h[1] ? null : show(0, h);
   }
 
-  // sync.js moved the highlight: both cursors and the short Now line go to the word, and a chart that is following
-  // goes to the answer on air (or turns the page of a long one).
-  function onWord() {
-    const w = col.querySelector('.w.now');
-    const wall = w ? F.air_t0_ms + Math.round(parseFloat(w.dataset.t) * 1000) + F.et_offset_ms : null;
-    if (wall === st.cursor) return;
+  // sync.js moved the highlight to `w` ({ wall, label }, null for no word): both cursors and the short Now line go to
+  // it, and a chart that is following goes to the answer on air (or turns the page of a long one).
+  function onWord(w) {
+    const wall = w ? w.wall : null;
+    if (wall === st.cursor) return;  // already there: at the start, when no word has been spoken yet
     st.cursor = wall;
     if (wall === null) {
       nowEl.textContent = '';
@@ -536,8 +539,7 @@
       if (st.follow && st.range && audio.currentTime < M.answers[0].t_start) toOpening();
       return;
     }
-    const box = w.closest('[data-now]');
-    nowEl.textContent = `${box ? box.dataset.now + ' · ' : ''}${etClock(wall)} ET`;
+    nowEl.textContent = `${w.label ? w.label + ' · ' : ''}${etClock(wall)} ET`;
     sCur.setAttribute('x1', sx(wall));
     sCur.setAttribute('x2', sx(wall));
     sCur.setAttribute('visibility', 'visible');
@@ -645,9 +647,9 @@
     const dialog = document.querySelector('.ft1-dialog');
     document.querySelector('.ft1-help').addEventListener('click', () => dialog.showModal());
     dialog.querySelector('.ft1-close').addEventListener('click', () => dialog.close());
-    new MutationObserver(onWord).observe(col, { subtree: true, attributes: true, attributeFilter: ['class'] });
+    document.addEventListener('fedtape:word', (e) => onWord(e.detail));
     show(0, home(0));  // the opening statement, until the audio says otherwise
-    onWord();
+    onWord(window.FT_sync.word());
     return true;
   }
 

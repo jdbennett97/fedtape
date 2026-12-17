@@ -1,18 +1,17 @@
-// Gate 6b live check for the replay page (app.py + sync.js). Paste into the browser console (or the in-app browser's
+// Gate 6b live check for the replay page (app.py, sync.js and onechart.js). Paste into the browser console (or the in-app browser's
 // JS tool, prefixed with `await`) AFTER one real click on the page: browsers only allow play() after a user gesture.
-// It recomputes everything from the page itself (data-t, data-now, window.FT), independently of sync.js's own code.
+// It recomputes everything from the page itself (data-t, data-now, window.FT), independently of the scripts' own code.
 //  1. Seeks: for every chair answer, pause and seek to its first word and to 6 random points inside it; each time the
-//     highlighted word must be the one at currentTime (its data-t <= currentTime < the next word's), every chart's
-//     cursor must sit at that word's time and the Now line must print its label, ET and UTC (Gate 6b-1's "the displayed
-//     cursor UTC equals that word's UTC time").
+//     highlighted word must be the one at currentTime (its data-t <= currentTime < the next word's), the chart's
+//     cursor and the timeline strip's must sit at that word's time, and the Now lines must print its label and ET
+//     (sync.js's own, not displayed, its UTC too: Gate 6b-1's "the cursor UTC equals that word's UTC time").
 //  2. Playback: play 3 answers for PLAY_S seconds each, sampling every 50 ms: is the highlight on the word at
-//     currentTime (if not, how late is it), and do the cursor and the Now line agree with the highlight? Meanwhile every
+//     currentTime (if not, how late is it), and do the cursors and the Now lines agree with the highlight? Meanwhile every
 //     websocket frame in either direction is logged, then 30 s more of playback with no click (Gate 6b-2: none over
-//     10 kB during playback; playback itself should send nothing, so only a click's own panel update shows up).
-//  3. Page turn: play the opening statement across the right edge of its answer view, then across an edge set inside a
-//     pause of over 3 s between words; the chart must turn the page both times.
+//     10 kB during playback; nothing on this page sends anything, so there should be no message at all).
+//  3. Page turn: play the opening statement across the right edge of its answer view; the chart must turn the page.
 //  4. Follow: a wheel on the transcript during playback stops following and shows the button; the button brings the
-//     word back into view; a scroll key on a "Play answer" button stops following, one in the charts column doesn't.
+//     word back into view; a scroll key on an answer's play button stops following, one in the chart's column doesn't.
 // "Highlighted" means sync.js's rule: the last word whose data-t <= currentTime + FT_sync.early_s (2 ms).
 // Timings in a hidden or throttled tab (the in-app browser pane) are upper bounds. It runs about 3 minutes: in the
 // in-app browser's JS tool (45 s per call) start it as `window.__gate6b = <this script>`, then `await window.__gate6b`.
@@ -41,14 +40,19 @@
                et: `${h % 12 || 12}:${p2(wall.getUTCMinutes())}:${p2(wall.getUTCSeconds())} ${h < 12 ? 'AM' : 'PM'}`,
                label: spans[k].closest('[data-now]').dataset.now };
     };
-    const plots = Object.entries(window.FT.plots).map(([sym, id]) => [sym, getElement(id).$el]);
-    const nowText = () => document.querySelector(`#c${window.FT.now} .ft-now`).textContent;
+    const M = window.FT1, el = getElement(M.plot), gd = el.$el, strip = document.querySelector('.ft1-scur');
+    const cursor = () => gd.layout.shapes[0];
+    const stripX = (x) => (Date.parse(x + 'Z') - M.view[0]) / (M.view[1] - M.view[0]) * 1000;  // the strip is 1000 units wide
+    const nowText = (which) => document.querySelector(`#c${window.FT.now} .${which}`).textContent;
+    const name = (card) => card.querySelector('.ft1-play').lastChild.textContent;  // after the icon
     const shown = () => { const on = document.querySelectorAll('.w.now'); return on.length === 1 ? spans.indexOf(on[0]) : (on.length ? -2 : -1); };
-    const agree = (k) => {  // the cursor and the Now line show word k
-      if (k < 0) return plots.every(([, gd]) => !gd.layout.shapes[0].visible) && nowText() === 'Now: —';
-      const e = expect(k), now = nowText();
-      const cursor = plots.every(([, gd]) => gd.layout.shapes[0].visible && gd.layout.shapes[0].x0 === e.x && gd.layout.shapes[0].x1 === e.x);
-      return cursor && now === `Now: ${e.label} · ${e.et} ET ${window.FT.u_text} · ${e.utc} UTC`;
+    const agree = (k) => {  // both cursors and both Now lines show word k
+      const c = cursor(), seen = strip.getAttribute('visibility') === 'visible';
+      if (k < 0) return !c.visible && !seen && nowText('ft-now') === 'Now: —' && nowText('ft1-now') === '';
+      const e = expect(k);
+      return c.visible && c.x0 === e.x && c.x1 === e.x && seen && Math.abs(strip.getAttribute('x1') - stripX(e.x)) < 0.006
+        && nowText('ft-now') === `Now: ${e.label} · ${e.et} ET ${window.FT.u_text} · ${e.utc} UTC`
+        && nowText('ft1-now') === `${e.label} · ${e.et} ET`;
     };
 
     // 1. seeks
@@ -69,7 +73,7 @@
         await done;
         await wait(40);
         const k = at(audio.currentTime), got = shown();
-        seeks.push({ answer: card.querySelector('.a-head').innerText.split(' · ')[0], t: +audio.currentTime.toFixed(3),
+        seeks.push({ answer: name(card), t: +audio.currentTime.toFixed(3),
                      word: k, highlight_ok: got === k, rule_ok: ts[k] <= audio.currentTime + early && (k + 1 === ts.length || audio.currentTime + early < ts[k + 1]),
                      cursor_and_now_ok: agree(k), utc: k >= 0 ? expect(k).utc : null });
       }
@@ -88,12 +92,12 @@
     engine.on('packetCreate', onOut);
     const plays = [];
     for (const label of PICKS) {
-      const card = cards.find((c) => c.querySelector('.a-head').innerText.startsWith(label.toUpperCase()));
+      const card = cards.find((c) => name(c) === label);
       audio.pause();
       await wait(300);
       const clickAt = performance.now();
       lastClick = clickAt;
-      card.querySelector('button').click();
+      card.querySelector('.ft1-play').click();
       await once('playing', 3000);
       const samples = [];
       while (performance.now() - clickAt < PLAY_S * 1000) {
@@ -111,7 +115,7 @@
     }
     // and 30 s of playback with no click at all: the clean measure of what playback itself sends
     audio.pause();
-    await wait(3000);  // let the last click's panel update arrive
+    await wait(3000);
     lastClick = null;
     const quietFrom = frames.length;
     audio.play();
@@ -125,41 +129,21 @@
 
     // 3. page turn: from 130 s after the opening statement's first word (its view ends at +135 s), play 12 s
     const opening = cards[0], first = spans.indexOf(opening.querySelector('.a-body .w[data-t]'));
-    opening.querySelector('button').click();
-    await wait(2500);  // the click's own zoom from Python
+    opening.querySelector('.ft1-play').click();
+    await wait(1000);
     audio.pause();
-    const [, gd] = plots[0], before = gd.layout.xaxis.range.slice();
-    let done = once('seeked', 3000);
+    const before = gd.layout.xaxis.range.slice();
+    const done = once('seeked', 3000);
     audio.currentTime = ts[first] + 130;
     await done;
     audio.play();
     await wait(12000);
     audio.pause();
     await wait(100);
-    const after = gd.layout.xaxis.range.slice(), cur = gd.layout.shapes[0].x0;
+    const after = gd.layout.xaxis.range.slice(), cur = cursor().x0;
     const ms = (s) => Date.parse(String(s).replace(' ', 'T').slice(0, 23) + 'Z');
     const turned = after[0] !== before[0] && ms(after[0]) <= ms(cur) && ms(cur) <= ms(after[1])
       && Math.abs((ms(after[1]) - ms(after[0])) - (ms(before[1]) - ms(before[0]))) <= 2;
-    // ... and with the right edge inside a pause of over 3 s between words (review finding 2026-10-06: the page didn't
-    // turn there, and the cursor stayed off the chart for good)
-    const g = ts.findIndex((t, i) => i + 1 < ts.length && ts[i + 1] - t > 3);
-    let inAPause = 'skipped: no pause over 3 s between words in this recording';
-    if (g >= 0) {
-      const wallIso = (t) => new Date(window.FT.air_t0_ms + Math.round(t * 1000) + window.FT.et_offset_ms).toISOString().slice(0, 23);
-      const edge = ms(wallIso(ts[g])) + 1000;
-      const view = [new Date(edge - 150000).toISOString().slice(0, 23), new Date(edge).toISOString().slice(0, 23)];
-      for (const [sym, d] of plots) await getElement(window.FT.plots[sym]).Plotly.relayout(d, { 'xaxis.range': view });
-      done = once('seeked', 3000);
-      audio.currentTime = ts[g] - 1;
-      await done;
-      audio.play();
-      await wait((ts[g + 1] - ts[g] + 2) * 1000);
-      audio.pause();
-      await wait(100);
-      const gapAfter = plots.map(([, d]) => d.layout.xaxis.range.slice()), gapCur = plots.map(([, d]) => d.layout.shapes[0].x0);
-      inAPause = { turned: plots.every(([, d], i) => ms(gapAfter[i][1]) !== edge && ms(gapAfter[i][0]) <= ms(gapCur[i]) && ms(gapCur[i]) <= ms(gapAfter[i][1])),
-                   pause_s: +(ts[g + 1] - ts[g]).toFixed(2), after: gapAfter[0], cursor: gapCur[0] };
-    }
 
     // 4. follow (two-column layout only)
     let followCheck = 'skipped: stacked layout';
@@ -174,20 +158,20 @@
       pill.click();
       await wait(2500);
       const k = shown(), r = spans[k].getBoundingClientRect(), c = col.getBoundingClientRect();
-      // keys: PageDown on a "Play answer" button (focus stays there after a click) scrolls the transcript, so it stops
-      // following; ArrowDown in the charts column doesn't (dispatched keys don't scroll, but sync.js judges the target)
-      const back = window.FT_sync.state().following;
-      document.querySelector('.ft-chart').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
-      const chartsKeyIgnored = window.FT_sync.state().following === true;
-      col.querySelector('.answer button').dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown', bubbles: true }));
+      // keys: PageDown on an answer's play button (focus stays there after a click) scrolls the transcript, so it stops
+      // following; ArrowDown in the chart's column doesn't (dispatched keys don't scroll, but sync.js judges the target)
+      const back = window.FT_sync.state().following, hiddenAgain = pill.hidden;  // before the keys stop it again
+      document.querySelector('.ft1-chart').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      const chartKeyIgnored = window.FT_sync.state().following === true;
+      col.querySelector('.ft1-play').dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown', bubbles: true }));
       const buttonKeyStops = window.FT_sync.state().following === false;
       followCheck = { stops_on_wheel_and_shows_button: stopped, button_brings_word_back: back && r.top >= c.top && r.bottom <= c.bottom,
-                      button_hidden_again: pill.hidden, charts_key_ignored: chartsKeyIgnored, play_button_key_stops: buttonKeyStops };
+                      button_hidden_again: hiddenAgain, chart_key_ignored: chartKeyIgnored, play_button_key_stops: buttonKeyStops };
       audio.pause();
     }
 
-    // the cost of one cursor move on one chart, as sync.js makes it (Gate 6b's budget: per word, not per frame)
-    const el = getElement(window.FT.plots[plots[0][0]]), t0 = performance.now(), x0 = gd.layout.shapes[0].x0;
+    // the cost of one cursor move on the chart, as onechart.js makes it (Gate 6b's budget: per word, not per frame)
+    const t0 = performance.now(), x0 = cursor().x0;
     for (let i = 0; i < 20; i++) await el.Plotly.relayout(gd, { 'shapes[0].x0': x0, 'shapes[0].x1': x0 });
     const relayoutMs = +((performance.now() - t0) / 20).toFixed(1);
 
@@ -201,7 +185,7 @@
                          types: [...new Set(quiet.map((f) => f.type))] },
       },
       tab,
-      page_turn: { turned, before, after, cursor: cur, in_a_pause: inAPause },
+      page_turn: { turned, before, after, cursor: cur },
       follow: followCheck,
       cursor_relayout_ms: relayoutMs,
     };

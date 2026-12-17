@@ -1,14 +1,17 @@
 // A fake page for onechart.js's browser half, run under node by tests/test_onechart.py: a small DOM parsed from the
-// HTML onechart.py really writes (so a class or attribute the two disagree on fails here), an audio element, a Plotly
-// that applies what it is told to a figure, and the word highlight that sync.js would move. onechart.js is loaded once
-// into that page, the steps on stdin are played, and what the page shows after each is reported; the Python side
-// decides what should have happened. (tests/sync_page.js does the same for sync.js.)
-// argv[2] = onechart.js; stdin = {ft, ft1, html, figure, narrow, late, plot_px, steps}; stdout = [snapshot after start, one per
-// step]. late: the chart isn't mounted when the script first looks (as on a cold load). plot_px: the plot area's width.
+// HTML app.py really writes (so a class or attribute the two disagree on fails here), an audio element, a Plotly
+// that applies what it is told to a figure, and the highlighted word. onechart.js is loaded once into that page, the
+// steps on stdin are played, and what the page shows after each is reported; the Python side decides what should have
+// happened. The word comes from a stand-in for sync.js (its event and FT_sync.word(), moved by the 'word' step), or,
+// with argv[3], from the real sync.js: then only the audio is moved. (tests/sync_page.js does the same for sync.js alone.)
+// argv[2] = onechart.js, argv[3] = sync.js or nothing; stdin = {ft, ft1, html, figure, narrow, late, at, plot_px, steps};
+// stdout = [snapshot after start, one per step]. late: the chart isn't mounted when the script first looks (as on a cold
+// load). at: where the audio already is by then. plot_px: the plot area's width.
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const SYNC = process.argv[3];
 const SVG_NS = 'http://www.w3.org/2000/svg', HTML_NS = 'http://www.w3.org/1999/xhtml';
 const VOID = new Set(['input', 'br', 'hr', 'img', 'meta', 'link']);
 const clone = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
@@ -78,7 +81,19 @@ class El {
     const e = Object.assign({ target: this, clientX: 0, clientY: 0 }, props);
     for (let n = this; n; n = n.parent) for (const f of n.listeners[type] || []) f(e);
   }
-  matches(sel) { return matchOne(this, sel); }
+  matches(sel) {  // a list of selectors, each of one compound or of several with spaces between (any ancestor)
+    return sel.split(',').some((s) => {
+      const parts = s.trim().split(/\s+/);
+      if (!matchOne(this, parts.pop())) return false;
+      let n = this.parent;
+      for (; parts.length && n; n = n.parent) if (matchOne(n, parts[parts.length - 1])) parts.pop();
+      return !parts.length;
+    });
+  }
+  contains(n) {
+    for (; n; n = n.parent) if (n === this) return true;
+    return false;
+  }
   closest(sel) {
     for (let n = this; n; n = n.parent) if (n.matches(sel)) return n;
     return null;
@@ -97,12 +112,13 @@ class El {
   close() { this.open = false; }
 }
 
-function matchOne(el, sel) {  // tag, .class, [attr] and [attr="value"] compounds: all onechart.js asks for
-  const m = /^([a-zA-Z][\w-]*)?((?:\.[\w-]+)*)((?:\[[\w-]+(?:="[^"]*")?\])*)$/.exec(sel.trim());
+function matchOne(el, sel) {  // tag, #id, .class, [attr] and [attr="value"] compounds: all the two scripts ask for
+  const m = /^([a-zA-Z][\w-]*)?(?:#([\w-]+))?((?:\.[\w-]+)*)((?:\[[\w-]+(?:="[^"]*")?\])*)$/.exec(sel.trim());
   if (!m) throw new Error(`fake page: unsupported selector ${sel}`);
   if (m[1] && el.tagName !== m[1]) return false;
-  for (const c of m[2].match(/\.[\w-]+/g) || []) if (!el.classes.includes(c.slice(1))) return false;
-  for (const a of m[3].match(/\[[\w-]+(?:="[^"]*")?\]/g) || []) {
+  if (m[2] && el.attrs.id !== m[2]) return false;
+  for (const c of m[3].match(/\.[\w-]+/g) || []) if (!el.classes.includes(c.slice(1))) return false;
+  for (const a of m[4].match(/\[[\w-]+(?:="[^"]*")?\]/g) || []) {
     const [, name, , value] = /^\[([\w-]+)(="([^"]*)")?\]$/.exec(a);
     if (!(name in el.attrs) || (value !== undefined && el.attrs[name] !== value)) return false;
   }
@@ -196,21 +212,29 @@ const Plotly = {
   },
 };
 
-const audio = {
-  currentTime: 0, paused: true, seeking: false, plays: 0, fail: null,
+const audio = {  // setting currentTime is a seek; its events come once the step that did it is over, as a browser's do
+  time: 0, pending: [], listeners: {}, paused: true, seeking: false, plays: 0, playedFrom: null,
+  fail: null,
+  get currentTime() { return this.time; },
+  set currentTime(t) { this.time = t; this.pending.push('seeking', 'seeked'); },
+  addEventListener(type, f) { (this.listeners[type] = this.listeners[type] || []).push(f); },
+  events() { for (const type of this.pending.splice(0)) for (const f of this.listeners[type] || []) f({ target: this }); },
   play() {
     this.plays++;
+    this.playedFrom = this.time;
     if (this.fail) return Promise.reject(Object.assign(new Error(this.fail), { name: this.fail }));
     this.paused = false;
+    this.pending.push('play');
     return Promise.resolve();
   },
-  pause() { this.paused = true; },
+  pause() { this.paused = true; this.pending.push('pause'); },
 };
-const media = { matches: !!input.narrow };
-const observers = [], frames = [];
-global.window = { FT: input.ft, FT1: input.ft1, matchMedia: () => media };
-global.document = { readyState: 'complete', querySelector: $, querySelectorAll: (s) => body.querySelectorAll(s),
-                    addEventListener() {},
+const media = { matches: !!input.narrow, addEventListener() {} };
+const frames = [], onDocument = {};
+global.window = { FT: input.ft, FT1: input.ft1, matchMedia: () => media, addEventListener() {} };
+global.document = { readyState: 'complete', body, querySelector: $, querySelectorAll: (s) => body.querySelectorAll(s),
+                    addEventListener(type, f) { (onDocument[type] = onDocument[type] || []).push(f); },
+                    dispatchEvent(e) { for (const f of onDocument[e.type] || []) f(e); },
                     createElementNS: (ns, tag) => Object.assign(new El(tag), { ns }) };
 let asked = 0;
 global.getElement = (id) => {  // late: first not mounted, then mounted but not drawn (no _fullLayout), then ready
@@ -228,24 +252,39 @@ for (const name of ['fetch', 'emitEvent', 'runMethod', 'XMLHttpRequest', 'WebSoc
 Object.defineProperty(globalThis, 'navigator', { value: { sendBeacon: trap('sendBeacon') }, configurable: true });
 global.window.socket = { emit: trap('socket.emit') };
 global.getHtmlElement = (id) => (id === input.ft.audio ? audio : null);
-global.requestAnimationFrame = (f) => { frames.push(f); };
-global.MutationObserver = class {
-  constructor(f) { this.f = f; }
-  observe(target, opts) { observers.push({ f: this.f, target, opts }); }
-};
+global.requestAnimationFrame = (f) => frames.push(f);
 
-function setWord(t) {  // as sync.js does: the last word that has started by audio time t wears .now (none for null)
-  for (const w of words) w.el.classList.remove('now');
+// What sync.js does when the highlighted word changes, as far as onechart.js can tell: the last word that has started by
+// audio time t is the word (none for null), and one event says so when it isn't the word it was.
+let word = null, at = -1;
+function setWord(t) {
+  let k = -1;
   if (t !== null) {
     let lo = 0, hi = words.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (words[mid].t <= t) lo = mid + 1; else hi = mid;
     }
-    if (lo > 0) words[lo - 1].el.classList.add('now');
+    k = lo - 1;
     audio.currentTime = t;
   }
-  for (const o of observers) o.f([]);
+  if (k === at) return;
+  at = k;
+  word = k < 0 ? null : { wall: input.ft.air_t0_ms + Math.round(words[k].t * 1000) + input.ft.et_offset_ms,
+                          label: words[k].el.closest('[data-now]').dataset.now };
+  document.dispatchEvent(new CustomEvent('fedtape:word', { detail: word }));
+}
+
+const LINE = 20, COL_H = 200, col = $('.ft-col');  // for the real sync.js: every word on its own line, 10 in view
+Object.assign(col, { clientTop: 0, clientHeight: COL_H, scrollTop: 0, scrollHeight: words.length * LINE,
+                     scrollTo(o) { this.scrollTop = o.top; } });
+col.box = { top: 0, bottom: COL_H };
+words.forEach((w, k) => {
+  w.el.getBoundingClientRect = () => ({ top: k * LINE - col.scrollTop, bottom: k * LINE - col.scrollTop + 16 });
+});
+for (const card of body.querySelectorAll('.answer')) {  // a card starts one line above its first word (its header)
+  const first = card.querySelector('.w');
+  card.getBoundingClientRect = () => ({ top: first.getBoundingClientRect().top - LINE });
 }
 
 const rowOf = (sym) => $(`.ft1-row[data-sym="${sym}"]`);
@@ -292,6 +331,12 @@ function run(step) {
   }
   if (name === 'dbl') return gd.emit('plotly_doubleclick');
   if (name === 'word') return setWord(a);
+  if (name === 'seek') { audio.currentTime = a; return null; }  // the player's own scrubber
+  if (name === 'frame') {  // playback reaches a: no events, just the next animation frame
+    audio.time = a;
+    return frames.splice(0).forEach((f) => f());
+  }
+  if (name === 'pause') return audio.pause();
   if (name === 'audio') return Object.assign(audio, a);
   if (name === 'narrow') { media.matches = a; return null; }
   if (name === 'help') return $('.ft1-help').fire('click');
@@ -320,6 +365,11 @@ function run(step) {
   throw new Error(`fake page: unknown step ${name}`);
 }
 
+function lit() {  // what the real sync.js shows: the highlighted words, its Now line, and whether the word is in view
+  const on = words.filter((w) => w.el.classList.contains('now')), r = on.length ? on[0].el.getBoundingClientRect() : null;
+  return { lit: on.map((w) => w.el.dataset.t), now: $('.ft-now').textContent, in_view: r && r.top >= 0 && r.bottom <= COL_H };
+}
+
 function snap() {
   const rows = {};
   for (const sym of input.ft1.symbols) {
@@ -346,25 +396,32 @@ function snap() {
              win: [+$('.ft1-swin').getAttribute('x'), +$('.ft1-swin').getAttribute('width')],
              cur: [+$('.ft1-scur').getAttribute('x1'), +$('.ft1-scur').getAttribute('x2'),
                    $('.ft1-scur').getAttribute('visibility')] },
-    audio: { t: audio.currentTime, plays: audio.plays, paused: audio.paused },
+    audio: { t: audio.currentTime, plays: audio.plays, paused: audio.paused }, played_from: audio.playedFrom,
     notes: { cap: $('[data-cap]').hidden, audio: $('[data-audio]').hidden }, warns,
     detail: { hidden: $('.ft1-detail').hidden, sym: card ? card.dataset.sym : null,
               text: $('.ft1-detail').textContent },
     selected: body.querySelectorAll('.answer.selected').map((c) => +c.dataset.i),
-    scrolls: side.scrolls, dialog: $('.ft1-dialog').open, calls: log.splice(0), extra,
+    sync: SYNC ? lit() : null, scrolls: side.scrolls, dialog: $('.ft1-dialog').open, calls: log.splice(0), extra,
   };
   extra = null;
   return clone(out);
 }
 
 (async () => {
+  if (SYNC) {
+    audio.time = input.at || 0;
+    require(path.resolve(SYNC));
+  } else {
+    global.window.FT_sync = { word: () => word };
+    if (input.at) setWord(input.at);
+  }
   require(path.resolve(process.argv[2]));
   for (let k = 0; k < 40 && !global.window.FT1_page.state().range; k++) await new Promise((r) => setTimeout(r, 50));
   if (!global.window.FT1_page.state().range) throw new Error('fake page: onechart.js did not start');
-  const observed = observers.map((o) => ({ col: o.target === $('.ft-col'), opts: o.opts }));
-  const out = [Object.assign(snap(), { observed, words: words.length, asked })];
+  const out = [Object.assign(snap(), { words: words.length, asked })];
   for (const step of input.steps) {
     run(step);
+    audio.events();
     await new Promise((r) => setImmediate(r));  // let audio.play()'s then-callbacks run
     out.push(snap());
   }

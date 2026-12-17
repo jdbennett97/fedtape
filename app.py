@@ -1,21 +1,34 @@
-"""Steps 6a and 6b: the replay page.
+"""The replay page: the press conference's words beside one chart of every security.
 
     uv run python app.py                 # then open http://127.0.0.1:8080
     uv run python app.py --port 8081 --date 2026-09-16
 
-One page: the Fed's audio, the official transcript (every word tagged with its audio time), and for each instrument in
-INSTRUMENTS a moves card and a price chart. Clicking an answer plays it from its first word and shows what each price
-did 10, 30, 60 and 120 s later, with the range of each change if the anchor clock is off by up to uncertainty_s.
-During playback (Step 6b, sync.js) the word being spoken is highlighted, a cursor on each chart sits at its start and
-the Now line shows its time, all in the browser: playback sends nothing to the server.
+On the left is the official transcript, every word tagged with its audio time; on the right, under the Fed's audio, a
+timeline strip of the whole press conference, one chart, and a checklist that is also the chart's colour key and the
+table of moves 10, 30, 60 and 120 s after each answer's first word. (Steps 6a and 6b built a page with a chart per
+security; Step 8 built this one beside it, and Step 9 made it the only one. The decisions are in the plan.)
 
-Everything comes from data/derived/<date>/ plus the raw audio.wav, served read-only through NiceGUI's media route
-(HTTP range requests, so seeking is exact). The page makes no network calls: NiceGUI serves every asset, plotly.js
-included, from /_nicegui/. Each figure is built once; afterwards only Plotly.relayout touches it, so Step 6b's
-per-word cursor never resends a figure. The audio is passed to ui.audio as a URL string, never a Path: a Path makes a
-shared auto route that NiceGUI deletes when any tab closes (found in the Step 6a research, 2026-10-02).
+User decisions, 2026-12-15: every security goes on one chart, drawn as its change since a base time in basis points
+(funds at $79 and $106 can't share a dollar axis); the checklist under the chart picks which are drawn, so another
+security is one more row; a colour is handed out when a box is ticked and kept until it is unticked; everything is
+ticked up to the cap (the palette's 8 colours). The whole press conference is a thin timeline strip above the chart,
+without numbers; the chart shows ONE answer and follows the audio to the answer on air; "so far" in the table is the
+change from the start of the press conference to the answer's first word.
+
+User decision, 2026-12-16: the reader picks where the chart's zero is with a switch above it ("Zero at"), and the
+default is the start of the press conference, so the lines don't restart at every answer; the other choice is the
+shown answer's first word, where a line's height reads as the table's number.
+
+The page is built once, from data/derived/<date>/ plus the raw audio.wav, which is served read-only through NiceGUI's
+media route (HTTP range requests, so seeking is exact). After that everything happens in the browser, and nothing is
+sent to the server: sync.js highlights the word being spoken, keeps the transcript following it and announces each
+change of word; onechart.js does the rest (picking an answer, ticking a box, the chart, the strip and both cursors).
+The page makes no network calls: NiceGUI serves every asset, plotly.js included, from /_nicegui/. The audio is passed
+to ui.audio as a URL string, never a Path: a Path makes a shared auto route that NiceGUI deletes when any tab closes
+(found in the Step 6a research, 2026-10-02).
 """
 import argparse
+import bisect
 import html
 import json
 from datetime import datetime, timezone
@@ -35,14 +48,26 @@ AUDIO_URL = "/media/audio.wav"
 IEX_TERMS = "https://www.iex.io/legal/hist-data-terms"
 IEX_LINE = ("Data provided for free by IEX. By accessing or using IEX Historical Data, you agree to the IEX Historical "
             "Data Terms of Use.")
-CHART_LABEL = "IEX-only prices: IEX quote midpoint (line), IEX trades (dots)"
-INK, AMBER, GREY = "#2C2C2A", "#BA7517", "#B4B2A9"
-CURSOR = "#D85A30"  # Step 6b's playback cursor: full height, unlike the short amber whiskers
-SLOT_SHAPES, SLOT_NOTES = 8, 6  # shapes[0..7] and annotations[0..5] are fixed slots; static ones follow
-BAND = (0, 1)  # trace indices of the ask and bid lines: sync.js refits the price axis from them when it turns the page
-Y_PAD, Y_MIN_SPAN = 0.015, 0.10  # $ around the prices in an answer's view, and the narrowest price axis
-NARROW = "(max-width:1000px)"  # the stacked (phone) layout, in the CSS and in sync.js
-SYNC_JS = Path(__file__).with_name("sync.js").read_text(encoding="utf-8")  # Step 6b, inlined into the page
+CHART_LABEL = "IEX-only prices: IEX quote midpoint (lines)"  # no trade dots here: Gate 7's wording for such a chart
+INK = "#2C2C2A"
+NARROW = "(max-width:1000px)"  # the stacked (phone) layout, in the CSS, sync.js and onechart.js
+# The eight categorical colours, in the order whose neighbours stay apart for colour-blind readers (checked with the
+# dataviz validator on a white surface, 2026-12-15). A ninth line would need a ninth hue, and none stays distinct, so
+# the palette's length is the cap on lines drawn at once.
+PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+CAP = len(PALETTE)
+LEAD_S, TAIL_S = 15, 135  # an answer's view: from 15 s before its first word to 135 s after
+VIEW_LEAD_S, VIEW_TAIL_S = 65, 50  # the whole press conference: this long before it begins and after its last move
+PAD_BP, MIN_SPAN_BP = 0.5, 4.0  # around the lines in view, and the narrowest y axis
+N_WHISKERS = 4  # shapes[3..6]: the clicked security's range at each horizon
+STRIP_W, STRIP_H = 1000, 100  # the timeline strip's own units: its SVG stretches to the panel's width
+STRIP_TICK_MS = 300_000  # a clock label every 5 minutes under the strip
+HOLD_MS = 5000  # a picked answer counts as on air this long before its first word (its audio starts a moment early)
+# What the lines are measured from, the default first (user decision 2026-12-16): the label on each switch button
+ZEROS = {"start": "the start of the press conference", "answer": "this answer's first word"}
+ZERO = "start"
+SYNC_JS = Path(__file__).with_name("sync.js").read_text(encoding="utf-8")  # both are inlined into the page
+ONECHART_JS = Path(__file__).with_name("onechart.js").read_text(encoding="utf-8")
 NS = 10**9
 
 
@@ -53,16 +78,16 @@ def et_offset_ms(date):
     return int(config.ET.utcoffset(datetime.fromisoformat(date).replace(hour=12)).total_seconds() * 1000)
 
 
-def xts(utc_ns, offset_ms, unit="ms"):
-    """Plotly date-axis values as naive New York wall-clock strings. Plotly shows a numeric date in the viewer's own
+def wall(utc_ns, offset_ms):
+    """New York wall-clock ms, rounded: one time or an array of them. Integers throughout: float64 can't hold ns since
+    the epoch (4 points came out 1 ms off)."""
+    return (utc_ns + 500_000) // 1_000_000 + offset_ms
+
+
+def iso(wall_ms):
+    """Wall-clock ms as a Plotly date-axis value: a naive ISO string. Plotly shows a numeric date in the viewer's own
     time zone (seen: 2:30 PM ET drawn as 7:30 AM in a Los Angeles browser) but a string exactly as written."""
-    ns = np.asarray(utc_ns, dtype=np.int64)  # integers: float64 can't hold ns since the epoch (4 points came out 1 ms off)
-    ms = (ns + 500_000) // 1_000_000 + offset_ms
-    return np.datetime_as_string(ms.astype("datetime64[ms]"), unit=unit).tolist()
-
-
-def xt(utc_ns, offset_ms):
-    return xts([utc_ns], offset_ms)[0]
+    return str(np.datetime_as_string(np.int64(wall_ms).astype("datetime64[ms]"), unit="ms"))
 
 
 def et(utc_ns, seconds=True):
@@ -70,9 +95,10 @@ def et(utc_ns, seconds=True):
     return t.strftime("%I:%M:%S %p" if seconds else "%I:%M %p").lstrip("0")
 
 
-def utc_clock(utc_ns):
-    t = datetime.fromtimestamp(utc_ns // NS, tz=timezone.utc)
-    return f"{t:%H:%M:%S}.{utc_ns % NS // 10**6:03d}"
+def wall_clock(wall_ms):
+    """'2:45 PM' from New York wall-clock ms."""
+    d = datetime.fromtimestamp(wall_ms / 1000, tz=timezone.utc)
+    return f"{d.hour % 12 or 12}:{d.minute:02d} {'AM' if d.hour < 12 else 'PM'}"
 
 
 def signed(v, digits=1):
@@ -96,19 +122,14 @@ def duration(seconds):
 
 
 def and_list(items):
-    """'a', 'a and b', 'a, b and c': the funds in the header and the explainer."""
+    """'a', 'a and b', 'a, b and c': the funds in the explainer."""
     return " and ".join([", ".join(items[:-1]), items[-1]] if len(items) > 1 else items)
-
-
-def clock(seconds):
-    m, s = divmod(int(seconds), 60)
-    return f"{m}:{s:02d}"
 
 
 # ---------------------------------------------------------------- the model, built once per process
 
 def word_ms(air0_ns, t_audio):
-    """A word's data-t in integer ms: its UTC time cut to the ms (as utc_clock prints it), minus air_t0 cut to the ms.
+    """A word's data-t in integer ms: its UTC time cut to the ms (as sync.js prints it), minus air_t0 cut to the ms.
     So window.FT.air_t0_ms + data-t * 1000 is exactly the ms the page prints for that word (Gate 6b-1 compares the
     cursor's UTC with the word's), and data-t never exceeds the word's audio start while air_t0 is a whole ms, so a click
     that seeks to the first word lands on it (user decision 2026-10-06: 3 decimals; at 2, 0.3% of words were 1-5 ms off)."""
@@ -340,162 +361,11 @@ def tip(r):
     return t
 
 
-def steps(ts_ns, values, offset_ms, unit="ms"):
-    """An hv step series keeping only the points where the value changes (exact for hv lines), plus the last."""
-    values = np.asarray(values)
-    if len(values) == 0:
-        return [], []
-    keep = np.r_[True, values[1:] != values[:-1]]
-    keep[-1] = True
-    return xts(np.asarray(ts_ns)[keep], offset_ms, unit), [round(float(v), 4) for v in values[keep]]
-
-
-def standing(q, lo_ns, hi_ns):
-    """The quotes that set the price over [lo_ns, hi_ns]: the one standing at lo_ns plus every update up to hi_ns."""
-    ts = q.ts_utc_ns.to_numpy()
-    first = max(int(np.searchsorted(ts, lo_ns, side="right")) - 1, 0)
-    return q.iloc[first:int(np.searchsorted(ts, hi_ns, side="right"))]
-
-
-def figure(sym, about, data, answers, offset_ms, on_air, u, statement, window):
-    """The chart for one instrument as a plain dict, built once. shapes[0..7] and annotations[0..5] are slots that
-    a click fills through Plotly.relayout; shapes[0] is Step 6b's cursor, which only sync.js moves. Every series is
-    drawn from the exact quote and trade times (a band from 1 s bars trailed the line by up to 1 s)."""
-    q, t = data["quotes"], data["trades"]
-    mx, my = steps(q.ts_utc_ns, (q.bid + q.ask) / 2, offset_ms)
-    bx, by = steps(q.ts_utc_ns, q.bid, offset_ms)
-    ax, ay = steps(q.ts_utc_ns, q.ask, offset_ms)
-
-    def y_range(lo_ns, hi_ns):  # over the x range shown (from the broadcast alone, TLT's dip after it was cut off)
-        held = standing(q, lo_ns, hi_ns)
-        if held.empty:
-            return [0, 1]
-        return [round(float(held.bid.min()) - 0.02, 4), round(float(held.ask.max()) + 0.02, 4)]
-
-    last_end = max(a["t0_ns"] for a in answers) + 120 * NS
-    air = (on_air[0] - 65 * NS, max(on_air[1], last_end) + 50 * NS)
-    x_air, x_all = [xt(ns, offset_ms) for ns in air], [xt(ns, offset_ms) for ns in window]
-    y_air, y_all = y_range(*air), y_range(*window)
-    slot_line = {"type": "line", "xref": "x", "yref": "y", "x0": x_air[0], "x1": x_air[0], "y0": y_air[0], "y1": y_air[0],
-                 "visible": False, "line": {"color": INK, "width": 1}}
-    band = dict(slot_line, type="rect", yref="paper", y0=0, y1=1, line={"width": 0}, layer="below")
-    shapes = [dict(slot_line, yref="paper", y0=0, y1=1, line={"color": CURSOR, "width": 1.5}),  # 0: Step 6b cursor
-              dict(band, fillcolor="rgba(29,158,117,0.14)"),  # 1: the selected answer (full height at any zoom)
-              dict(band, fillcolor="rgba(127,119,221,0.28)"),  # 2: first word +/- uncertainty_s
-              dict(slot_line, line={"color": "#888780", "width": 1, "dash": "dash"})]  # 3: price at first word
-    shapes += [dict(slot_line, line={"color": INK, "width": 5}, opacity=0.35) for _ in range(4)]  # 4-7: whiskers
-    shapes.append({"type": "line", "xref": "x", "yref": "paper", "x0": xt(statement, offset_ms),
-                   "x1": xt(statement, offset_ms), "y0": 0, "y1": 1, "line": {"color": GREY, "width": 1, "dash": "dot"}})
-    shapes.append({"type": "rect", "xref": "x", "yref": "paper", "x0": xt(on_air[0], offset_ms),
-                   "x1": xt(on_air[1], offset_ms), "y0": 0, "y1": 1, "line": {"width": 0},
-                   "fillcolor": "rgba(136,135,128,0.05)", "layer": "below"})
-    notes = [{"text": CHART_LABEL, "xref": "paper", "yref": "paper", "x": 0, "y": 1.0, "xanchor": "left",
-              "yanchor": "bottom", "xshift": -50, "showarrow": False, "font": {"size": 10, "color": "#5F5E5A"}}]
-    notes += [{"text": "", "xref": "x", "yref": "y", "axref": "x", "ayref": "y", "x": x_air[0], "y": y_air[0],
-               "ax": x_air[0], "ay": y_air[0], "visible": False, "showarrow": True, "arrowhead": 2, "arrowsize": 1,
-               "arrowwidth": 1.4, "arrowcolor": INK, "font": {"size": 10, "color": INK}, "yanchor": "bottom"}
-              for _ in range(4)]  # 1-4: arrows from the price at the first word to the price at t0 + h
-    notes.append({"text": f"first word ±{u:.2f} s", "xref": "x", "yref": "paper", "x": x_air[0], "y": 0,
-                  "yanchor": "bottom", "xanchor": "left", "showarrow": False, "visible": False,
-                  "font": {"size": 10, "color": "#534AB7"}})  # 5
-    notes.append({"text": f"FOMC statement, {et(statement, seconds=False)}", "xref": "x", "yref": "paper", "x": xt(statement, offset_ms),
-                  "y": 0.9, "yanchor": "top", "xanchor": "left", "showarrow": False,
-                  "font": {"size": 10, "color": "#888780"}})
-    for a in answers:
-        shapes.append({"type": "rect", "xref": "x", "yref": "paper", "x0": xt(a["t0_ns"], offset_ms),
-                       "x1": xt(a["end_ns"], offset_ms), "y0": 0, "y1": 1, "line": {"width": 0},
-                       "fillcolor": "rgba(29,158,117,0.06)", "layer": "below"})
-        notes.append({"text": a["chip"] if a["kind"] != "answer" else f"A{a['chip']}", "xref": "x", "yref": "paper",
-                      "x": xt(a["t0_ns"], offset_ms), "y": 1, "yanchor": "top", "xanchor": "left",
-                      "showarrow": False, "font": {"size": 9, "color": "#0F6E56"}})
-    clear = {f"shapes[{k}].visible": False for k in range(1, SLOT_SHAPES)}
-    clear |= {f"annotations[{k}].visible": False for k in range(1, SLOT_NOTES)}
-    labels = range(SLOT_NOTES + 1, len(notes))  # the answer tags: readable over the press conference, a blur all afternoon
-    name = about.split(":")[0]  # the fund's name; the description is in the explainer
-    title = f"<b>{html.escape(sym)}</b>" + (f" · {html.escape(name)}" if name else "")
-    when = "%{x|%-I:%M:%S.%L %p}"
-    return {
-        "data": [
-            {"type": "scattergl", "mode": "lines", "x": ax, "y": ay, "line": {"width": 0, "shape": "hv"},
-             "hoverinfo": "skip", "name": "IEX ask"},
-            {"type": "scattergl", "mode": "lines", "x": bx, "y": by, "line": {"width": 0, "shape": "hv"},
-             "fill": "tonexty", "fillcolor": "rgba(136,135,128,0.22)", "hoverinfo": "skip", "name": "IEX bid–ask"},
-            {"type": "scattergl", "mode": "lines", "x": mx, "y": my, "line": {"color": INK, "width": 1.6, "shape": "hv"},
-             "name": "IEX quote midpoint", "hovertemplate": f"{when}<br>midpoint $%{{y:.3f}}<extra></extra>"},
-            {"type": "scattergl", "mode": "markers", "x": xts(t.ts_utc_ns, offset_ms),
-             "y": [round(float(p), 4) for p in t.price], "customdata": [int(s) for s in t["size"]],
-             "marker": {"size": 4, "color": "#378ADD", "opacity": 0.55}, "name": "IEX trades (odd lots left out)",
-             "hovertemplate": f"{when}<br>trade $%{{y:.3f}} × %{{customdata}} sh<extra></extra>"},
-        ],
-        "layout": {
-            "title": {"text": title, "x": 0, "xanchor": "left", "y": 0.985, "yanchor": "top", "font": {"size": 13}},
-            "height": 340, "margin": {"l": 56, "r": 12, "t": 52, "b": 58}, "hovermode": "closest",
-            "showlegend": False,  # the legend is HTML under the chart, so it wraps on a phone
-            "plot_bgcolor": "#ffffff", "paper_bgcolor": "#ffffff",
-            "xaxis": {"type": "date", "range": x_air, "showgrid": False, "hoverformat": "%-I:%M:%S.%L %p",
-                      "tickformatstops": [{"dtickrange": [None, 60_000], "value": "%-I:%M:%S"},
-                                          {"dtickrange": [60_000, None], "value": "%-I:%M %p"}]},
-            "yaxis": {"range": y_air, "tickprefix": "$", "tickformat": ".2f", "gridcolor": "#EEEDE8"},
-            "shapes": shapes, "annotations": notes,
-            "updatemenus": [{"type": "buttons", "direction": "right", "x": 0, "xanchor": "left", "y": -0.16,
-                             "yanchor": "top", "showactive": False, "pad": {"t": 0}, "font": {"size": 10},
-                             "buttons": [{"label": "Press conference", "method": "relayout",
-                                          "args": [{"xaxis.range": x_air, "yaxis.range": y_air, **clear,
-                                                    **{f"annotations[{k}].visible": True for k in labels}}]},
-                                         {"label": "Whole afternoon", "method": "relayout",
-                                          "args": [{"xaxis.range": x_all, "yaxis.range": y_all, **clear,
-                                                    **{f"annotations[{k}].visible": False for k in labels}}]}]}],
-        },
-        "config": {"displaylogo": False, "responsive": True, "scrollZoom": False, "displayModeBar": False,
-                   "doubleClick": "reset"},
-    }
-
-
-def patch(rows, answer, data, offset_ms, u, intos, n_labels):
-    """The Plotly.relayout keys (dotted paths only) that show one answer on one chart; it also turns the answer tags
-    back on after the 'Whole afternoon' button hid them."""
-    t0, end = answer["t0_ns"], answer["end_ns"]
-    lo_ns, hi_ns = t0 - 15 * NS, t0 + 135 * NS
-    win = standing(data["quotes"], lo_ns, hi_ns)  # includes the quote standing at t0, so the first-word price too
-    ok = [r for r in rows if not r.get("reason")]
-    ys = list(win.bid) + list(win.ask) + [r["base_mid"] + r[k] / 100 for r in ok for k in ("move_lo_c", "move_hi_c")]
-    y0, y1 = (min(ys) - Y_PAD, max(ys) + Y_PAD) if ys else (0, 1)
-    if y1 - y0 < Y_MIN_SPAN:
-        mid = (y0 + y1) / 2
-        y0, y1 = mid - Y_MIN_SPAN / 2, mid + Y_MIN_SPAN / 2
-    x = lambda ns: xt(ns, offset_ms)  # noqa: E731
-    p = {"xaxis.range": [x(lo_ns), x(hi_ns)], "yaxis.range": [round(y0, 4), round(y1, 4)],
-         "shapes[1].x0": x(t0), "shapes[1].x1": x(end), "shapes[1].visible": True,
-         "shapes[2].x0": x(t0 - round(u * NS)), "shapes[2].x1": x(t0 + round(u * NS)), "shapes[2].visible": True,
-         "annotations[5].x": x(t0 + round(u * NS)), "annotations[5].visible": True}
-    p |= {f"annotations[{k}].visible": True for k in range(SLOT_NOTES + 1, SLOT_NOTES + 1 + n_labels)}  # answer tags
-    base = ok[0]["base_mid"] if ok else None
-    if base is not None:
-        p |= {"shapes[3].x0": x(t0), "shapes[3].x1": x(t0 + max(int(r["h_s"]) for r in rows) * NS),
-              "shapes[3].y0": base, "shapes[3].y1": base, "shapes[3].visible": True}
-    else:
-        p["shapes[3].visible"] = False
-    for k, (r, into) in enumerate(zip(rows[:4], intos[:4])):
-        if r.get("reason"):
-            p[f"shapes[{4 + k}].visible"] = False
-            p[f"annotations[{1 + k}].visible"] = False
-            continue
-        cls, _, _ = move_view(r, into, u)
-        color = GREY if "mv-grey" in cls else AMBER if "mv-flag" in cls else INK
-        xh = x(t0 + int(r["h_s"]) * NS)
-        p |= {f"shapes[{4 + k}].x0": xh, f"shapes[{4 + k}].x1": xh,
-              f"shapes[{4 + k}].y0": r["base_mid"] + r["move_lo_c"] / 100,
-              f"shapes[{4 + k}].y1": r["base_mid"] + r["move_hi_c"] / 100,
-              f"shapes[{4 + k}].line.color": color, f"shapes[{4 + k}].visible": True,
-              f"annotations[{1 + k}].x": xh, f"annotations[{1 + k}].y": r["end_mid"],
-              f"annotations[{1 + k}].ax": xh, f"annotations[{1 + k}].ay": r["base_mid"],
-              f"annotations[{1 + k}].text": f"{signed(r['move_c'])}¢" + (" (too short)" if "mv-grey" in cls else ""),
-              # the label sits at the arrow's tail: put it on the side away from the arrow so it doesn't hide it
-              f"annotations[{1 + k}].yanchor": "top" if r["end_mid"] > r["base_mid"] else "bottom",
-              f"annotations[{1 + k}].showarrow": bool(r["move_c"]),  # a 0.0¢ arrow is just a head pointing nowhere
-              f"annotations[{1 + k}].arrowcolor": color, f"annotations[{1 + k}].font.color": color,
-              f"annotations[{1 + k}].visible": True}
-    return p
+def midpoint_steps(quotes, offset_ms):
+    """The midpoint as a step line: New York wall-clock ms and dollars at every quote that changed it."""
+    mid = ((quotes.bid + quotes.ask) / 2).to_numpy()
+    keep = np.diff(mid, prepend=np.nan) != 0  # the first quote always counts
+    return {"t": wall(quotes.ts_utc_ns.to_numpy()[keep], offset_ms), "mid": [round(float(v), 4) for v in mid[keep]]}
 
 
 def quiet_moves(m, gapless):
@@ -506,18 +376,15 @@ def quiet_moves(m, gapless):
 
 
 def load_symbol(date, sym, src):
-    out = config.DERIVED / date
-    paths = {"bars": out / f"bars_{sym}.parquet", "moves": out / f"moves_{sym}.parquet"}
-    missing = [p.name for p in paths.values() if not p.exists()]
-    if missing:
-        raise FileNotFoundError(f"{', '.join(missing)} not built: run `uv run python iex.py`, then `uv run python bars.py`")
+    """One security's moves file, its quotes (the valid ones, one state per ns) and whether its feed lost messages."""
+    path = config.DERIVED / date / f"moves_{sym}.parquet"
+    if not path.exists():
+        raise FileNotFoundError(f"{path.name} not built: run `uv run python iex.py`, then `uv run python bars.py`")
     source = bars.READERS[src]
-    trades, quotes = source.trades(sym, date), source.quotes(sym, date)
-    lo, hi = config.window_ns(date)
-    trades = trades[bars.price_eligible(trades) & (trades.ts_utc_ns >= lo) & (trades.ts_utc_ns < hi)]
+    quotes = source.quotes(sym, date)
     quotes = quotes[bars.valid_quotes(quotes)].drop_duplicates("ts_utc_ns", keep="last")  # one state per ns: feed order
-    return {"bars": pd.read_parquet(paths["bars"]), "moves": pd.read_parquet(paths["moves"]), "trades": trades,
-            "quotes": quotes, "gapless": bool(getattr(source, "gapless", lambda d: False)(date))}
+    return {"moves": pd.read_parquet(path), "quotes": quotes,
+            "gapless": bool(getattr(source, "gapless", lambda d: False)(date))}
 
 
 def check_built(date, symbols):
@@ -555,7 +422,6 @@ def build_model(date, symbols):
         raise ValueError(f"official_words: turn {turn_ids[k + 1]} starts before turn {turn_ids[k]}, so the page can't "
                          "tell which turn is airing; check the alignment (align.py)")
     on_air = (air0 + round(words.t_audio_start.min() * NS), air0 + round(words.t_audio_end.max() * NS))
-    statement = config.on_date(date, config.STATEMENT_ET)
     model = {"date": date, "u": u, "air0_ns": air0, "offset_ms": offset, "turns": turns, "answers": answers,
              "spans": word_spans(turns, words, air0), "now_labels": now_labels(turns, answers), "on_air": on_air,
              "symbols": {}}
@@ -569,7 +435,7 @@ def build_model(date, symbols):
             if t0.empty or abs(int(t0.iloc[0].value) - a["t0_ns"]) > 10**6:
                 raise ValueError(f"moves_{sym}.parquet doesn't match the current anchor and words (turn {a['turn']}): "
                                  "re-run `uv run python bars.py`")
-        cards, patches, moves = {}, {}, {}
+        cards, moves = {}, {}
         for a in answers:
             rows = [dict(r._asdict(), tip=tip(r._asdict()) if not r.reason else "")
                     for r in m[m.turn == a["turn"]].sort_values("h_s").itertuples(index=False)]
@@ -578,22 +444,12 @@ def build_model(date, symbols):
             note = (f"The broadcast ended at {et(on_air[1])}; windows that end after it also cover trading after the "
                     "press conference." if a["kind"] == "closing" else "")
             cards[a["turn"]] = moves_card(sym, about, rows, intos, u, note)
-            moves[a["turn"]] = list(zip(rows, intos))  # the rows themselves, for onechart.py's table
-            patches[a["turn"]] = patch(rows, a, data, offset, u, intos, len(answers))
-        priced = m[m.reason == ""]
-        zero = sum(direction(r) == "could be zero" for r in priced.to_dict("records"))
-        counts = (f"Of {len(m)} {sym} moves: {int(priced.crosses_next_turn.sum())} run into a later turn, "
-                  f"{int(priced.wide.sum())} had a wide quote, {int((priced.stale & ~priced.quiet).sum())} a stale "
-                  f"quote, {int(priced.quiet.sum())} a quote unchanged for over 5 s, "
-                  f"{int(priced.below_anchor_resolution.sum())} too short to time; {zero} could be zero over the clock "
-                  "range" + (f"; {len(m) - len(priced)} have no price." if len(priced) < len(m) else "."))
+            moves[a["turn"]] = list(zip(rows, intos))  # the rows themselves, for the table
         mids = (data["quotes"].bid + data["quotes"].ask) / 2
         held = data["quotes"].ts_utc_ns.between(*on_air)
         price = float(mids[held].mean()) if held.any() else float("nan")
-        model["symbols"][sym] = {"about": about, "price": price, "cards": cards, "patches": patches, "moves": moves,
-                                 "counts": counts,
-                                 "figure": figure(sym, about, data, answers, offset, on_air, u, statement,
-                                                  config.window_ns(date))}
+        model["symbols"][sym] = {"about": about, "price": price, "cards": cards, "moves": moves,
+                                 "midpoint": midpoint_steps(data["quotes"], offset)}
     return model
 
 
@@ -602,36 +458,187 @@ def model(date):
     return build_model(date, dict(instruments.INSTRUMENTS))
 
 
-# ---------------------------------------------------------------- the page
+# ---------------------------------------------------------------- what the browser gets (pure)
+
+def series(steps, lo_ms, hi_ms, ref_ms):
+    """One security's midpoint steps over [lo_ms, hi_ms]: the quote standing at lo_ms plus every change up to hi_ms,
+    as ms since ref_ms and dollars."""
+    t = steps["t"]
+    first = max(int(np.searchsorted(t, lo_ms, side="right")) - 1, 0)
+    last = int(np.searchsorted(t, hi_ms, side="right"))
+    ts, ys = (t[first:last] - ref_ms).tolist(), steps["mid"][first:last]
+    if ts and ts[-1] < hi_ms - ref_ms:  # the last quote stands to the end of the view: draw it that far
+        ts, ys = ts + [int(hi_ms - ref_ms)], ys + ys[-1:]
+    return {"t": ts, "mid": ys}
+
+
+def standing(s, t_rel):
+    """The midpoint standing t_rel ms after the series' reference time (its first point when t_rel is before them
+    all; None for an empty series). As onechart.js's standing."""
+    return s["mid"][max(bisect.bisect_right(s["t"], t_rel) - 1, 0)] if s["mid"] else None
+
+
+def cell(r, into, u):
+    """One number in the table: a move in basis points, how it looks, and its range in plain words (the tooltip).
+    move_view decides the look, so the table and the moves card can't disagree."""
+    h = int(r["h_s"])
+    if r.get("reason"):
+        return {"h": h, "text": "—", "grey": True, "flag": False, "faint": False, "tip": r["reason"], "lo": None,
+                "hi": None}
+    cls, pills, _ = move_view(r, into, u)
+    grey, flag = "mv-grey" in cls, "mv-flag" in cls
+    lo, hi, c, bp = r["move_lo_c"], r["move_hi_c"], r["move_c"], r["move_bp"]
+    text = signed(bp)
+    text = f"({text})" if grey else text  # a flagged cell gets its * from the CSS, so the digits stay in line
+    rng = "the same" if lo == hi else f"{signed(lo)} to {signed(hi)}¢"
+    tip = (f"{signed(c)}¢ ({signed(bp)} bp) {horizon_words(h)} after the first word. If the word aired up "
+           f"to {u:.2f} s earlier or later: {rng}." + "".join(f" {t[0].upper()}{t[1:]}." for _, t in pills))
+    per_cent = 100 / r["base_mid"]  # one cent in bp of the price at the first word
+    return {"h": h, "text": text, "grey": grey, "flag": flag,
+            "faint": direction(r) in ("could be zero", "no change"), "tip": tip,
+            "lo": round(lo * per_cent, 3), "hi": round(hi * per_cent, 3)}
+
+
+def short_name(about):
+    """'long-term US government bonds' from instruments.ABOUT's 'iShares ...: a fund of long-term US government
+    bonds'; nothing for a symbol without a description."""
+    what = about.split(":", 1)[1].strip() if ":" in about else ""
+    return what.removeprefix("a fund of ")
+
+
+def chart_model(m):
+    """Everything onechart.js needs, as JSON-ready values. Times are New York wall-clock ms (UTC ms + the day's
+    offset), the numbers behind Plotly's x strings."""
+    off = m["offset_ms"]
+    answers = m["answers"]
+    horizons = sorted({int(r["h_s"]) for s in m["symbols"].values() for rows in s["moves"].values() for r, _ in rows})
+    last_end = max(a["t0_ns"] for a in answers) + max(horizons, default=120) * NS
+    view = [wall(m["on_air"][0] - VIEW_LEAD_S * NS, off), wall(max(m["on_air"][1], last_end) + VIEW_TAIL_S * NS, off)]
+    out = {"cap": CAP, "palette": PALETTE, "lead_s": LEAD_S, "tail_s": TAIL_S, "pad": PAD_BP, "min_span": MIN_SPAN_BP,
+           "view": view, "t_ref": view[0], "on_air": [wall(t, off) for t in m["on_air"]], "horizons": horizons,
+           "whiskers": N_WHISKERS, "u_ms": round(m["u"] * 1000), "u_text": f"±{m['u']:.2f} s", "hold_ms": HOLD_MS,
+           "zero": ZERO, "zeros": ZEROS, "began_et": et(m["on_air"][0]),  # to the second, as each answer's "et"
+           "answers": [{"turn": a["turn"], "label": a["label"], "asker": a["asker"], "t0": wall(a["t0_ns"], off),
+                        "end": wall(a["end_ns"], off), "t_start": a["t_start"], "et": et(a["t0_ns"])}
+                       for a in answers],
+           "symbols": list(m["symbols"]), "series": {}, "moves": {}, "base": {}, "so_far": {}, "cards": {}}
+    for sym, s in m["symbols"].items():
+        out["series"][sym] = series(s["midpoint"], view[0], view[1], view[0])
+        rows = [s["moves"][a["turn"]] for a in answers]
+        out["moves"][sym] = [[cell(r, into, m["u"]) for r, into in rs] for rs in rows]
+        out["base"][sym] = [next((float(r["base_mid"]) for r, _ in rs if not r.get("reason")), None) for rs in rows]
+        # "so far": from the midpoint standing when the press conference began to each answer's first-word price, bp
+        began = standing(out["series"][sym], out["on_air"][0] - view[0])
+        out["so_far"][sym] = [None if b is None or not began else round((b / began - 1) * 1e4, 6)
+                              for b in out["base"][sym]]
+        out["cards"][sym] = [s["cards"][a["turn"]] for a in answers]
+    return out
+
+
+def figure(cm, answers):
+    """The one chart as a plain dict, built once with CAP empty lines: onechart.js fills a line when a box is ticked
+    (line k wears PALETTE[k]) and only restyles and relayouts after that. shapes[0..6] are slots it moves: the
+    word's cursor, the shown answer, its first word +/- uncertainty_s, then the whiskers."""
+    x0 = iso(cm["view"][0])
+    line = {"type": "line", "xref": "x", "yref": "paper", "x0": x0, "x1": x0, "y0": 0, "y1": 1, "visible": False,
+            "line": {"color": INK, "width": 1.5}}
+    band = dict(line, type="rect", line={"width": 0}, layer="below")
+    shapes = [line,  # 0: the word playing now
+              dict(band, fillcolor="rgba(44,44,42,0.07)"),  # 1: the picked answer
+              dict(band, fillcolor="rgba(44,44,42,0.22)")]  # 2: its first word +/- uncertainty_s
+    shapes += [dict(line, yref="y", line={"color": INK, "width": 5}, opacity=0.4) for _ in range(N_WHISKERS)]
+    notes, last = [], None
+    gap = (cm["view"][1] - cm["view"][0]) / 45  # a tag needs about this much room at the widest view
+    for a, c in zip(answers, cm["answers"]):
+        shapes.append(dict(band, x0=iso(c["t0"]), x1=iso(c["end"]), visible=True, fillcolor="rgba(44,44,42,0.035)"))
+        if last is None or c["t0"] - last >= gap:  # tags that would overprint are left out; the bands still click
+            notes.append({"text": a["chip"], "xref": "x", "yref": "paper", "x": iso(c["t0"]), "y": 1, "yanchor": "top",
+                          "xanchor": "left", "showarrow": False, "font": {"size": 10, "color": "#5F5E5A"}})
+            last = c["t0"]
+    return {
+        "data": [{"type": "scattergl", "mode": "lines", "x": [], "y": [], "visible": False, "hoverinfo": "none",
+                  "line": {"color": color, "width": 2, "shape": "hv"}} for color in PALETTE],
+        "layout": {
+            "height": 330, "margin": {"l": 48, "r": 14, "t": 8, "b": 40}, "showlegend": False,
+            "plot_bgcolor": "#ffffff", "paper_bgcolor": "#ffffff", "dragmode": "zoom",
+            "hovermode": "x", "hoverdistance": -1, "spikedistance": -1,
+            "xaxis": {"type": "date", "range": [iso(v) for v in cm["view"]], "gridcolor": "#EEEDE8", "tickangle": 0,
+                      "showspikes": True, "spikemode": "across", "spikesnap": "cursor", "spikethickness": 1,
+                      "spikedash": "solid", "spikecolor": "#B4B2A9",
+                      "tickformatstops": [{"dtickrange": [None, 60_000], "value": "%-I:%M:%S"},
+                                          {"dtickrange": [60_000, None], "value": "%-I:%M %p"}]},
+            "yaxis": {"range": [-MIN_SPAN_BP / 2, MIN_SPAN_BP / 2], "fixedrange": True, "tickformat": "+.1~f",
+                      "gridcolor": "#EEEDE8", "zeroline": True, "zerolinecolor": "#B4B2A9",
+                      "title": {"text": "bp", "font": {"size": 11, "color": "#5F5E5A"}, "standoff": 4}},
+            "shapes": shapes, "annotations": notes,
+        },
+        "config": {"displaylogo": False, "responsive": True, "scrollZoom": False, "displayModeBar": False,
+                   "doubleClick": False},
+    }
+
+
+# ---------------------------------------------------------------- the page's HTML (pure)
 
 CSS = """
 .nicegui-content{padding:0!important;gap:0!important}
 body{background:#FAFAF8;color:#2C2C2A}
 .ft-page{display:flex;flex-direction:column;height:100vh;width:100%}
-.ft-top{padding:10px 18px;border-bottom:1px solid #E5E3DC;background:#fff}
-.ft-title{font-size:15px;font-weight:500}.ft-sub{font-size:12.5px;color:#5F5E5A}
-.ft-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:6px}
-.ft-now{font-size:12.5px;color:#444441}
-.ft-chips .q-btn{min-height:22px;padding:0 8px;font-size:11.5px;border-radius:999px}
-.ft-chips .chip-on{background:#E6F1FB!important;color:#0C447C!important}
-.ft-explain{padding:8px 12px;border:1px solid #E5E3DC;border-radius:12px;background:#fff;font-size:12.5px;
-color:#444441;margin-bottom:12px}
-.ft-explain summary{cursor:pointer;font-weight:500;color:#2C2C2A}
-.ft-explain dl{display:grid;grid-template-columns:110px 1fr;gap:2px 12px;margin:6px 0}
-.ft-explain dt{font-weight:500}.ft-explain .ex{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:8px}
+.ft-top{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:8px 18px;border-bottom:1px solid #E5E3DC;
+background:#fff}
+.ft1-title{font-size:15px;font-weight:500}.ft1-date{font-size:13px;color:#5F5E5A;margin-left:6px}
+.ft-now{display:none}.ft1-now-box{flex:1;min-width:0}.ft1-now{font-size:13px;color:#444441}
+.ft1-help,.ft1-follow,.ft1-close{font:inherit;font-size:13px;border:1px solid #D3D1C7;background:#fff;
+border-radius:8px;padding:3px 10px;cursor:pointer;color:#2C2C2A;white-space:nowrap}
+.ft1-help:hover,.ft1-follow:hover,.ft1-close:hover{background:#F5F4EF}
 .ft-grid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr)}
 .ft-col{overflow-y:auto;padding:12px 18px}.ft-col+.ft-col{border-left:1px solid #E5E3DC}
-.t-mod{font-size:12.5px;color:#888780;margin:6px 0}.t-rep{font-size:13px;color:#5F5E5A;margin:10px 0}
-.t-who{font-size:11.5px;font-weight:500;letter-spacing:.02em;color:#5F5E5A;margin-bottom:2px}
+.t-mod{font-size:13px;color:#888780;margin:6px 0}.t-rep{font-size:14px;color:#5F5E5A;margin:10px 0}
+.t-who{font-size:12px;font-weight:500;letter-spacing:.02em;color:#5F5E5A;margin-bottom:2px}
 .answer{border:1px solid #E5E3DC;border-radius:12px;padding:8px 12px;margin:10px 0;background:#fff;width:100%}
 .answer.selected{border-color:#85B7EB;background:#F5F9FD}
-.a-head{font-size:11.5px;color:#0F6E56;font-weight:500}.a-meta{font-size:11.5px;color:#5F5E5A}
-.a-body{font-size:13.5px;line-height:1.6;margin-top:4px}
+.ft1-play{font:inherit;font-size:13px;font-weight:500;color:#0F6E56;display:inline-flex;align-items:center;gap:2px;
+cursor:pointer;border:0;background:none;padding:2px 8px 2px 2px;border-radius:6px}
+.ft1-play:hover{background:#E1F5EE}.ft1-play .material-icons{font-size:18px}
+.a-meta{font-size:12px;color:#5F5E5A;margin-left:6px}.a-body{font-size:15px;line-height:1.65;margin-top:4px}
 .w.now{background:#ffe9a8;border-radius:3px}
 .ft-follow-box{position:sticky;bottom:12px;height:0;z-index:5}
 .ft-follow{position:absolute;bottom:0;left:50%;transform:translateX(-50%);border:1px solid #85B7EB;border-radius:999px;
 background:#E6F1FB;color:#0C447C;font-size:12px;padding:3px 12px;cursor:pointer;white-space:nowrap}
-.mv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:10px;margin:8px 0}
+.ft1-strip{position:relative;height:56px;border:1px solid #E5E3DC;border-radius:8px;background:#fff;cursor:pointer;
+overflow:hidden}.ft1-strip svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+.ft1-strip .b{fill:rgba(44,44,42,0.07)}.ft1-strip .b:hover{fill:rgba(44,44,42,0.14)}
+.ft1-slines,.ft1-swin,.ft1-scur{pointer-events:none}
+.ft1-slines path{fill:none;stroke-width:1.25;vector-effect:non-scaling-stroke}
+.ft1-swin{fill:rgba(44,44,42,0.10);stroke:#2C2C2A;stroke-width:1.5;vector-effect:non-scaling-stroke}
+.ft1-scur{stroke:#2C2C2A;stroke-width:1.5;vector-effect:non-scaling-stroke}
+.ft1-stag{position:absolute;top:1px;padding-left:2px;font-size:10px;color:#5F5E5A;pointer-events:none}
+.ft1-saxis{position:relative;height:15px;font-size:10px;color:#888780;margin:1px 0 8px}
+.ft1-saxis span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.ft1-head{display:flex;align-items:baseline;gap:10px;justify-content:space-between}
+.ft1-what{font-size:16px;font-weight:500}.ft1-sub{font-size:13px;color:#5F5E5A;margin:2px 0 8px}
+.ft1-zero{display:flex;align-items:center;flex-wrap:wrap;gap:0;font-size:13px;color:#5F5E5A;margin:4px 0 2px}
+.ft1-zero span{margin-right:8px}
+.ft1-zero button{font:inherit;font-size:13px;border:1px solid #D3D1C7;background:#fff;color:#2C2C2A;padding:3px 10px;
+cursor:pointer;white-space:nowrap}.ft1-zero button:first-of-type{border-radius:8px 0 0 8px}
+.ft1-zero button:last-of-type{border-radius:0 8px 8px 0;border-left:0}.ft1-zero button:hover{background:#F5F4EF}
+.ft1-zero button.on{background:#2C2C2A;border-color:#2C2C2A;color:#fff;cursor:default}
+.ft1-chart{border:1px solid #E5E3DC;border-radius:12px;background:#fff;padding:4px 6px;cursor:pointer}
+.ft1-key{font-size:12px;color:#5F5E5A;margin:6px 2px 0}.ft1-key a{color:#185FA5}
+.ft1-table{border:1px solid #E5E3DC;border-radius:12px;background:#fff;margin-top:10px;font-size:13px}
+.ft1-row{display:grid;grid-template-columns:24px 18px minmax(0,1fr) 58px repeat(var(--n),64px) 84px;
+align-items:center;gap:4px;padding:5px 10px;border-top:1px solid #EEEDE8}
+.ft1-row:first-child{border-top:0}.ft1-hd{font-size:12px;color:#5F5E5A}
+.ft1-row[data-sym]:hover,.ft1-row.focus{background:#F5F4EF}
+.ft1-row .n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ft1-row .n.faint{color:#888780}.ft1-row .n.flag{color:#854F0B}.ft1-row .n.grey{color:#B4B2A9}
+.ft1-row .hz{position:relative;padding-right:10px}.ft1-row .hz.flag::after{content:"*";position:absolute;right:1px}
+.ft1-row .pt{color:#5F5E5A}.ft1-row .sf{color:#5F5E5A;border-right:1px solid #E5E3DC;padding-right:8px}
+.ft1-row input{width:15px;height:15px;cursor:pointer}
+.ft1-sw{width:14px;height:4px;border-radius:2px;box-shadow:inset 0 0 0 1px #D3D1C7}.ft1-row.on .ft1-sw{box-shadow:none}
+.ft1-name{font:inherit;border:0;background:none;padding:0;text-align:left;cursor:pointer;color:#2C2C2A;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ft1-name span{color:#5F5E5A;margin-left:4px}
+.ft1-note{font-size:12px;color:#854F0B;margin:6px 2px 0}
+.ft1-detail{margin-top:10px}.ft1-detail .mv-card{max-width:520px}
 .mv-card{border:1px solid #E5E3DC;border-radius:12px;padding:8px 12px;background:#fff}
 .mv-title{font-size:13px;margin-bottom:4px}
 .mv-head,.mv-row{display:grid;grid-template-columns:52px 74px minmax(0,1fr) 84px;gap:8px;align-items:center}
@@ -649,18 +656,144 @@ background:#E6F1FB;color:#0C447C;font-size:12px;padding:3px 12px;cursor:pointer;
 .pill-amber{background:#FAEEDA;color:#633806}.pill-red{background:#FCEBEB;color:#791F1F}
 .pill-grey{background:#F1EFE8;color:#444441}
 .mv-line{font-size:12px;color:#444441;margin-top:5px}
-.ft-sel{font-size:13px;font-weight:500;margin:2px 0 4px}.ft-empty{font-size:13px;color:#5F5E5A;margin:6px 0}
-.ft-chart{border:1px solid #E5E3DC;border-radius:12px;padding:6px 8px;background:#fff;margin:10px 0}
-.ft-cite{font-size:11px;color:#888780;margin:2px 4px}.ft-cite a,.ft-foot a{color:#185FA5}
-.ft-counts{font-size:12px;color:#5F5E5A;margin:2px 0 10px}
 .ft-foot{font-size:11.5px;color:#888780;border-top:1px solid #E5E3DC;padding-top:8px;margin-top:12px}
-.ft-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:#5F5E5A;margin:0 4px 2px}
-.ft-legend .lg{display:inline-flex;align-items:center;gap:4px}.ft-legend .sw{display:inline-block;width:12px}
-@media """ + NARROW + """{.ft-page{height:auto}.ft-grid{display:block}.ft-col{overflow:visible}
-.ft-col+.ft-col{border-left:0}.ft-top{position:sticky;top:0;z-index:10}
-.ft-explain dl{grid-template-columns:80px 1fr}.mv-grid{grid-template-columns:minmax(0,1fr)}
-.mv-head,.mv-row{grid-template-columns:46px 66px minmax(0,1fr) 70px;gap:6px}.ft-follow-box{display:none}}
+.ft-foot a{color:#185FA5}
+.ft1-dialog{border:1px solid #E5E3DC;border-radius:12px;padding:14px 18px;max-width:760px;width:calc(100% - 32px);
+color:#2C2C2A}.ft1-dialog::backdrop{background:rgba(44,44,42,0.35)}
+.ft1-dialog p{font-size:13.5px;line-height:1.55;margin:0 0 8px}
+.ft1-dhead{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-weight:500}
+.ft-explain{background:#fff;font-size:12.5px;color:#444441}
+.ft-explain summary{cursor:pointer;font-weight:500;color:#2C2C2A}
+.ft-explain dl{display:grid;grid-template-columns:110px 1fr;gap:2px 12px;margin:6px 0}
+.ft-explain dt{font-weight:500}.ft-explain .ex{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:8px}
+@media """ + NARROW + """{.ft-page{height:auto}.ft-grid{display:flex;flex-direction:column}.ft1-side{order:-1}
+.ft-col{overflow:visible}.ft-col+.ft-col{border-left:0}.ft-top{position:sticky;top:0;z-index:10}
+.ft-explain dl{grid-template-columns:80px 1fr}.ft-follow-box{display:none}
+.mv-head,.mv-row{grid-template-columns:46px 66px minmax(0,1fr) 70px;gap:6px}
+.ft1-row{grid-template-columns:18px 12px minmax(34px,1fr) 38px repeat(var(--n),45px);gap:3px;padding:5px 6px;
+font-size:12px}.ft1-row .hz{padding-right:7px}
+.ft1-row .pt{display:none}.ft1-row .sf{padding-right:4px}
+.ft1-name span{display:none}}
 """
+
+
+def transcript_html(m):
+    """The transcript column: every turn, with the Chair's answers as cards whose header plays them. The classes and
+    data-now attributes are the ones sync.js reads (.w[data-t], [data-now], .answer, .ft-follow)."""
+    by_turn = {a["turn"]: (i, a) for i, a in enumerate(m["answers"])}
+    out = []
+    for t in m["turns"].itertuples():
+        spans, now_as = m["spans"][t.turn], now_attr(m["now_labels"][t.turn])
+        who = html.escape(t.speaker)
+        if t.turn in by_turn:
+            i, a = by_turn[t.turn]
+            meta = f"{et(a['t0_ns'], seconds=False)} ET · {duration((a['end_ns'] - a['t0_ns']) / NS)}"
+            if a["asker"]:
+                meta += f" · to {html.escape(a['asker'])}"
+            if a["estimated"]:
+                meta += " · start time estimated"
+            out.append(f'<div class="answer" data-i="{i}"><button type="button" class="ft1-play" data-i="{i}" '
+                       'title="Play from the first word"><i class="material-icons" aria-hidden="true">play_arrow</i>'
+                       f'{a["label"]}</button><span class="a-meta">{meta}</span>'
+                       f'<div class="a-body" {now_as}>{spans}</div></div>')
+        elif t.role == "reporter":
+            out.append(f'<div class="t-rep" {now_as}><div class="t-who">{who} · question</div>{spans}</div>')
+        else:
+            out.append(f'<div class="t-mod" {now_as}><b>{who}</b> ({t.role}) {spans}</div>')
+    out.append('<div class="ft-follow-box"><button type="button" class="ft-follow" hidden>↓ Back to the current '
+               'word</button></div>')
+    return "".join(out)
+
+
+def strip_html(cm, answers):
+    """The timeline: the whole press conference in one thin strip above the chart, each answer a band, with a clock
+    label every 5 minutes underneath. It carries no numbers: onechart.js draws the ticked securities' lines in it
+    (.ft1-slines), the stretch the chart is showing (.ft1-swin) and the word playing (.ft1-scur)."""
+    v0, v1 = cm["view"]
+    x = lambda wall_ms: round((wall_ms - v0) / (v1 - v0) * STRIP_W, 2)  # noqa: E731  (as onechart.js's stripX)
+    bands, tags, shown = [], [], None
+    gap = (v1 - v0) / 45  # a tag needs about this much room
+    for i, (a, c) in enumerate(zip(answers, cm["answers"])):
+        bands.append(f'<rect class="b" data-i="{i}" x="{x(c["t0"])}" y="0" width="{round(x(c["end"]) - x(c["t0"]), 2)}" '
+                     f'height="{STRIP_H}"><title>{html.escape(a["label"])} · {c["et"]} ET</title></rect>')
+        if shown is None or c["t0"] - shown >= gap:  # as figure(): a tag that would overprint is left out
+            tags.append(f'<span class="ft1-stag" style="left:{x(c["t0"]) / 10:.2f}%">{html.escape(a["chip"])}</span>')
+            shown = c["t0"]
+    ticks = "".join(f'<span style="left:{x(t) / 10:.2f}%">{wall_clock(t)}</span>'
+                    for t in range(-(-v0 // STRIP_TICK_MS) * STRIP_TICK_MS, v1 + 1, STRIP_TICK_MS))
+    return (f'<div class="ft1-strip" title="The whole press conference: click to play from there">'
+            f'<svg viewBox="0 0 {STRIP_W} {STRIP_H}" preserveAspectRatio="none" role="img" '
+            f'aria-label="The whole press conference">{"".join(bands)}<g class="ft1-slines"></g>'
+            f'<rect class="ft1-swin" x="0" y="1" width="0" height="{STRIP_H - 2}"/>'
+            f'<line class="ft1-scur" x1="0" x2="0" y1="0" y2="{STRIP_H}" visibility="hidden"/></svg>'
+            f'{"".join(tags)}</div><div class="ft1-saxis">{ticks}</div>')
+
+
+def table_html(cm):
+    """The checklist: one row per security with its tick box, colour swatch, name, its change so far (.sf: from the
+    start of the press conference to the answer's first word), one cell per horizon (.hz) and one for the pointer
+    (.pt). onechart.js fills the cells."""
+    hz = "".join(f'<span class="n hz" title="Change from this answer\'s first word to {horizon_words(h)} '
+                 f'after it">{horizon(h)}</span>' for h in cm["horizons"])
+    began = cm["began_et"]
+    rows = [f'<div class="ft1-row ft1-hd"><span></span><span></span><span>Security</span><span class="n sf" '
+            f'title="Change from the start of the press conference ({began} ET) to this answer\'s first word">so far'
+            f'</span>{hz}<span class="n pt" data-pt title="Each line\'s height at the time under the mouse: its change '
+            f'since {html.escape(ZEROS[cm["zero"]])}">pointer'
+            f'</span></div>']
+    for sym in cm["symbols"]:
+        about = instruments.ABOUT.get(sym, "")
+        s = html.escape(sym)
+        cells = "".join(f'<span class="n hz" data-h="{h}"></span>' for h in cm["horizons"])
+        rows.append(f'<div class="ft1-row" data-sym="{s}" title="{html.escape(about)}">'
+                    f'<input type="checkbox" aria-label="Show {s} on the chart"><span class="ft1-sw"></span>'
+                    f'<button type="button" class="ft1-name"><b>{s}</b><span>{html.escape(short_name(about))}</span>'
+                    f'</button><span class="n sf"></span>{cells}<span class="n pt">–</span></div>')
+    return f'<div class="ft1-table" style="--n:{len(cm["horizons"])}">{"".join(rows)}</div>'
+
+
+def side_head_html(zero=ZERO):
+    """The chart's title, the switch for where its zero is, and what the lines measure. The follow button shows only
+    while the chart is not following the audio."""
+    buttons = "".join(f'<button type="button" data-zero="{z}" class="{"on" if z == zero else ""}" '
+                      f'aria-pressed="{"true" if z == zero else "false"}">{html.escape(label)}</button>'
+                      for z, label in ZEROS.items())
+    return ('<div class="ft1-head"><span class="ft1-what"></span><button type="button" class="ft1-follow" hidden>'
+            'Back to the current word</button></div>'
+            f'<div class="ft1-zero" role="group" aria-label="Where the chart\'s zero is"><span>Zero at</span>{buttons}'
+            '</div><div class="ft1-sub"></div>')
+
+
+def side_foot_html(m, cm, date):
+    """Under the chart: one key and one IEX credit for every line, the checklist, the notes and the footer."""
+    key = (f'<div class="ft1-key">Each line is one security\'s IEX quote midpoint. Dark band: this answer\'s first '
+           f'word {cm["u_text"]}. Shaded: the Chair\'s answers. Vertical line: the word playing now. The time axis '
+           'counts from this answer\'s first word. The timeline on top is the whole press conference: click it to '
+           f'play from there; its clock times are ET, as aired. {CHART_LABEL}. '
+           f'<a href="{IEX_TERMS}" target="_blank" rel="noopener">{IEX_LINE}</a></div>')
+    notes = (f'<div class="ft1-note" data-cap hidden>The chart draws at most {CAP} at once: untick one first.</div>'
+             '<div class="ft1-note" data-audio hidden>The audio didn\'t start. Try the play button on the player.</div>'
+             '<div class="ft1-key" data-legend>* (amber): read with care. The number also covers what came next, or '
+             'the quote was wide or stale; point at it for which, and for whether it could be zero. Grey: no change, '
+             'or small enough that it could be zero given our timing. In brackets: too short to time. So far: the '
+             'change from the start of the press conference to this answer\'s first word; the columns after it: the '
+             'change from that first word. Click a name for the detail; bars on the chart then show the range each '
+             'of its moves could take if our timing is off.</div>')
+    return key + table_html(cm) + notes + '<div class="ft1-detail" hidden></div>' + footer(date)
+
+
+def fed_source(date):
+    """The official transcript, the same URL fetch.py downloads from."""
+    return fetch.FED_TRANSCRIPT.format(ymd=date.replace("-", ""))
+
+
+def footer(date):
+    return (f'<div class="ft-foot">Not investment advice. <a href="{IEX_TERMS}" target="_blank" rel="noopener">{IEX_LINE}</a> '
+            f'<a href="{fed_source(date)}" target="_blank" rel="noopener">Transcript and audio: Board of Governors of the Federal '
+            'Reserve System, public domain.</a> Prices are IEX\'s own best bid and offer, not the national best bid and '
+            'offer (NBBO); the two midpoints are equal whenever IEX\'s spread is 1 cent, unless the NBBO is locked or '
+            'crossed.</div>')
+
 
 EXAMPLE_ROWS = [  # labelled examples of every state, drawn by the real renderer (Sep 16 has no greyed moves)
     dict(h_s=10, move_c=2.0, move_bp=2.5, move_lo_c=1.5, move_hi_c=2.5, base_mid=81.0, crosses_next_turn=False,
@@ -699,149 +832,61 @@ caused it.</dd></dl>
 is shown</div>{rows}{notes}</div></div></details>"""
 
 
-def legend(u):
-    """The chart's legend as HTML under the plot, so it wraps on a phone (a Plotly legend covered the title there)."""
-    item = '<span class="lg"><span class="sw" style="{}"></span>{}</span>'
-    return ('<div class="ft-legend">' + "".join(item.format(s, t) for s, t in [
-        (f"height:2px;background:{INK}", "IEX quote midpoint"),
-        ("height:9px;background:rgba(136,135,128,0.35)", "IEX bid–ask"),
-        ("height:6px;width:6px;border-radius:50%;background:#378ADD", "IEX trades (odd lots left out)"),
-        ("height:9px;background:rgba(127,119,221,0.5)", f"first word ±{u:.2f} s"),
-        ("height:12px;width:4px;background:#888780", f"range if the clock is off ±{u:.2f} s"),
-        ("height:9px;background:rgba(29,158,117,0.25)", "the Chair's answers"),
-        (f"height:12px;width:2px;background:{CURSOR}", "the word playing now"),
-    ]) + '<span class="lg">Times are ET, as aired.</span></div>')
+def help_html(m):
+    return ('<dialog class="ft1-dialog"><div class="ft1-dhead"><span>How to read this page</span>'
+            '<button type="button" class="ft1-close">Close</button></div>'
+            '<p>Each line is one security\'s price, drawn as its change since a starting moment in basis points '
+            '(1 bp is 1/100 of 1%), so funds at different prices can share one chart. "Zero at", above the chart, '
+            'picks the starting moment. The start of the press conference: the lines run on from one answer to the '
+            'next; a line\'s height at the answer\'s first word (the middle of the dark band) is "so far" in the '
+            'table, and what it does in the next 30 s is the "+30 s" number. This answer\'s first word: every line starts the answer at zero, and its height '
+            '30 s later is the "+30 s" number itself.</p>'
+            '<p>The timeline on top is the whole press conference. The chart follows the audio to the answer on air; '
+            'zoom by dragging, and "Back to the current word" follows again.</p>'
+            '<p>Tick a box to draw a security and untick it to hide it. Click a name for that security\'s detail: the '
+            'change in cents, and the range it could take if our timing is off.</p>'
+            f'{explainer(m)}</dialog>')
 
 
-def fed_source(date):
-    """The official transcript, the same URL fetch.py downloads from."""
-    return fetch.FED_TRANSCRIPT.format(ymd=date.replace("-", ""))
+def script_json(value):
+    """JSON safe inside a <script>: the moves cards hold closing tags."""
+    return json.dumps(value).replace("</", "<\\/")
 
 
-def footer(date):
-    return (f'<div class="ft-foot">Not investment advice. <a href="{IEX_TERMS}" target="_blank" rel="noopener">{IEX_LINE}</a> '
-            f'<a href="{fed_source(date)}" target="_blank" rel="noopener">Transcript and audio: Board of Governors of the Federal '
-            'Reserve System, public domain.</a> Prices are IEX\'s own best bid and offer, not the national best bid and '
-            'offer (NBBO); the two midpoints are equal whenever IEX\'s spread is 1 cent, unless the NBBO is locked or '
-            'crossed.</div>')
-
+# ---------------------------------------------------------------- the page
 
 def root(date):
-    """Build the page. Figures go in once, inside the HTTP page; clicks only send small messages."""
+    """Build the page: everything goes in once, inside the HTTP page; after that the browser does the work."""
     from nicegui import ui
 
     m = model(date)
+    cm = chart_model(m)
     ui.add_css(CSS)
-    page = ui.element("div").classes("ft-page")
-    state = {"turn": None}
-    cards, chips, boxes, plots = {}, {}, {}, {}
-
-    def play_here(t):
-        """Seek, then play, in the browser inside the click itself: playback starts in tens of ms, before the server
-        round trip and the redraw of the cards and charts (Gate 6a measured up to 0.83 s through Python), and the user
-        gesture lets play() through. emit() then runs select() for the panels. A play() that fails (other than being
-        cut short by the next click, AbortError) is logged and reported on the page."""
-        return (f"(e) => {{ const a = getHtmlElement({audio.id}); a.currentTime = {t}; "
-                "a.play().catch((err) => { if (err.name !== 'AbortError') { console.warn('fedtape: audio did not start', "
-                "err); emitEvent('ft_audio_failed', err.name); } }); emit(); }")
-
-    ui.on("ft_audio_failed", lambda e: ui.notify(f"The audio didn't start ({e.args}). Try the play button on the "
-                                                 "player.", type="warning"))
     day = datetime.fromisoformat(date)
-    funds = and_list(list(m["symbols"]))
-    with page:
+    with ui.element("div").classes("ft-page"):
         with ui.element("div").classes("ft-top"):
-            ui.html(f'<div class="ft-title">fedtape · FOMC press conference, {day:%a %b} {day.day} {day.year}</div>'
-                    f'<div class="ft-sub">Hear what the Fed Chair said and see what {html.escape(funds)} did in the '
-                    'seconds after. Click any answer to start. All times are US Eastern (ET), as aired.</div>',
-                    sanitize=False)
-            with ui.element("div").classes("ft-row"):
-                audio = ui.audio(AUDIO_URL).style("height:36px;min-width:360px").mark("audio")
-                now = ui.html('<span class="ft-now">Now: —</span>', sanitize=False).mark("now")
-            with ui.element("div").classes("ft-row ft-chips"):
-                ui.html('<span class="ft-sub">Answers:</span>', sanitize=False)
-                for a in m["answers"]:
-                    chips[a["turn"]] = ui.button(a["chip"]).props("flat dense no-caps").mark(f"chip-{a['turn']}").on(
-                        "click", lambda _, t=a["turn"]: select(t, True), js_handler=play_here(a["t_start"]))
+            ui.html(f'<span class="ft1-title">fedtape</span><span class="ft1-date">FOMC press conference, {day:%a %b} '
+                    f'{day.day} {day.year}</span>', sanitize=False)
+            audio = ui.audio(AUDIO_URL).style("height:36px;min-width:300px").mark("audio")
+            # sync.js writes its own Now line into .ft-now (hidden here); onechart.js writes the short one beside it
+            now = ui.html('<span class="ft-now">Now: —</span><span class="ft1-now"></span>',
+                          sanitize=False).classes("ft1-now-box").mark("now")
+            ui.html('<button type="button" class="ft1-help">How to read this</button>', sanitize=False)
         with ui.element("div").classes("ft-grid"):
             with ui.element("div").classes("ft-col"):
-                ui.html(explainer(m), sanitize=False)  # read first, then it scrolls away with the transcript
-                by_turn = {a["turn"]: a for a in m["answers"]}
-                for t in m["turns"].itertuples():
-                    spans = m["spans"][t.turn]
-                    now_as = now_attr(m["now_labels"][t.turn])
-                    if t.turn in by_turn:
-                        a = by_turn[t.turn]
-                        meta = f"aired {et(a['t0_ns'])} ET (±{m['u']:.2f} s) · {duration((a['end_ns'] - a['t0_ns']) / NS)}"
-                        if a["asker"]:
-                            meta += f" · to {html.escape(a['asker'])}"
-                        if a["estimated"]:
-                            meta += " · * start time estimated from the words around it"
-                        with ui.element("div").classes("answer").mark(f"card-{t.turn}") as card:
-                            ui.html(f'<div class="a-head">{a["label"].upper()} · {html.escape(t.speaker)}</div>'
-                                    f'<div class="a-meta">{meta}</div>', sanitize=False)
-                            ui.button("Play answer", icon="play_arrow").props("flat dense no-caps size=sm").mark(
-                                f"answer-{t.turn}").on("click", lambda _, tt=t.turn: select(tt),
-                                                       js_handler=play_here(a["t_start"]))
-                            ui.html(f'<div class="a-body" {now_as}>{spans}</div>', sanitize=False)
-                        cards[t.turn] = card
-                    elif t.role == "reporter":
-                        ui.html(f'<div class="t-rep" {now_as}><div class="t-who">{html.escape(t.speaker)} · question'
-                                f'</div>{spans}</div>', sanitize=False)
-                    else:
-                        ui.html(f'<div class="t-mod" {now_as}><b>{html.escape(t.speaker)}</b> ({t.role}) {spans}</div>',
-                                sanitize=False)
-                # shown by sync.js once the reader scrolls the transcript during playback (two-column layout only)
-                ui.html('<button type="button" class="ft-follow" hidden>↓ Back to the current word</button>',
-                        sanitize=False).classes("ft-follow-box").mark("follow")
-            with ui.element("div").classes("ft-col"):
-                header = ui.html('<div class="ft-empty">Click any answer (the Play answer buttons, or the row of '
-                                 'numbers above) to hear it from its first word. This panel then shows what each price '
-                                 'did 10, 30, 60 and 120 s later.</div>', sanitize=False).classes("ft-sel-box").mark(
-                                     "selected")
-                with ui.element("div").classes("mv-grid"):
-                    for sym in m["symbols"]:
-                        boxes[sym] = ui.html("", sanitize=False).mark(f"moves-{sym}")
-                for sym, s in m["symbols"].items():
-                    with ui.element("div").classes("ft-chart"):
-                        plots[sym] = ui.plotly(s["figure"]).classes("w-full").mark(f"plot-{sym}")
-                        ui.html(legend(m["u"]) + f'<div class="ft-cite">{CHART_LABEL}. <a href="{IEX_TERMS}" '
-                                f'target="_blank" rel="noopener">{IEX_LINE}</a></div>', sanitize=False)
-                    ui.html(f'<div class="ft-counts">{html.escape(s["counts"])}</div>', sanitize=False)
-                ui.html(footer(date), sanitize=False)
-
-    def select(turn, from_rail=False):
-        """The panels for one answer (the click's js_handler has already started the audio at its first word)."""
-        a = by_turn[turn]
-        prev = state["turn"]
-        if prev is not None:
-            cards[prev].classes(remove="selected")
-            chips[prev].classes(remove="chip-on")
-        cards[turn].classes(add="selected")
-        chips[turn].classes(add="chip-on")
-        state["turn"] = turn
-        to = f" · to {html.escape(a['asker'])}" if a["asker"] else ""
-        header.set_content(f'<div class="ft-sel">{a["label"]}{to} · first word aired {et(a["t0_ns"])} ET '
-                           f'±{m["u"]:.2f} s <span class="ft-sub">({clock(a["t_start"])} into the recording, '
-                           f'{utc_clock(a["t0_ns"])} UTC)</span></div>')
-        # the Now line is sync.js's alone from here on: it follows the audio (and a set_content would overwrite it)
-        for sym, s in m["symbols"].items():
-            boxes[sym].set_content(s["cards"][turn])
-            plots[sym].run_plot_method("relayout", s["patches"][turn])
-        # stacked (narrow) layout: show the result, which sits below the transcript; wide layout: a chip click brings
-        # the answer into the transcript column
-        go = '.scrollIntoView({block:"start",behavior:"smooth"})'
-        narrow = (f"const h = getHtmlElement({header.id}), bar = document.querySelector('.ft-top').offsetHeight; "
-                  "window.scrollTo({top: h.getBoundingClientRect().top + scrollY - bar - 8, behavior: 'smooth'});")
-        ui.run_javascript(f"if (window.matchMedia({json.dumps(NARROW)}).matches) {{ {narrow} }}"  # below the sticky bar
-                          + (f" else getHtmlElement({cards[turn].id}){go};" if from_rail else ""))
-
-    hooks = {"air_t0_ms": m["air0_ns"] // 10**6, "et_offset_ms": m["offset_ms"], "u_text": f"±{m['u']:.2f} s",
-             "audio": audio.id, "now": now.id,
-             "plots": {sym: p.id for sym, p in plots.items()}, "band": BAND, "y_pad": Y_PAD, "y_min": Y_MIN_SPAN,
-             "narrow": NARROW}
-    ui.add_head_html(f"<script>window.FT = {json.dumps(hooks)};</script>")  # what sync.js reads
+                ui.html(transcript_html(m), sanitize=False).mark("transcript")
+            with ui.element("div").classes("ft-col ft1-side"):
+                ui.html(strip_html(cm, m["answers"]) + side_head_html(), sanitize=False).mark("strip")
+                with ui.element("div").classes("ft1-chart"):
+                    plot = ui.plotly(figure(cm, m["answers"])).classes("w-full").mark("plot")
+                ui.html(side_foot_html(m, cm, date), sanitize=False).mark("table")
+        ui.html(help_html(m), sanitize=False)
+    ft = {"air_t0_ms": m["air0_ns"] // 10**6, "et_offset_ms": m["offset_ms"], "u_text": cm["u_text"],
+          "audio": audio.id, "now": now.id, "narrow": NARROW}  # what sync.js reads, and onechart.js some of it
+    ui.add_head_html(f"<script>window.FT = {json.dumps(ft)};</script>")
+    ui.add_head_html(f"<script>window.FT1 = {script_json(dict(cm, plot=plot.id))};</script>")
     ui.add_head_html(f"<script>{SYNC_JS}</script>")
+    ui.add_head_html(f"<script>{ONECHART_JS}</script>")
 
 
 def setup(date=config.DATE):
