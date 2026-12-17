@@ -19,6 +19,11 @@ Every word of the official transcript gets a time in the Fed's audio. That audio
 
 The replay page plays the press conference next to one price chart. Every fund is a line on that chart, drawn as its change in basis points since the press conference began (or since the first word of the answer shown), so funds at different prices can be compared. A table beside it gives each fund's change after the answer on screen, and a timeline strip shows the whole press conference. The word being spoken is highlighted in the transcript, a cursor follows it on the chart and the strip, and the chart moves to the answer on air. Clicking an answer plays it from its first word.
 
+Twenty seconds of the page, with sound, from the answer to Nick Timiraos at 2:52 PM ET. The Chair says "Inflation is the problem", and over those twenty seconds all six funds fall, TLT by 8.6 basis points. The vertical line on the chart is the word being spoken.
+
+https://github.com/user-attachments/assets/93952174-21a2-4c2d-9a8c-0f564c0901f5
+
+
 ## Quick start
 
 1. `uv sync` (Python 3.11; on Windows with Smart App Control on, see [Windows note](#windows-smart-app-control)).
