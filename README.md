@@ -19,8 +19,6 @@ Every word of the official transcript gets a time in the Fed's audio. That audio
 
 The replay page plays the press conference next to one price chart. Every fund is a line on that chart, drawn as its change in basis points since the press conference began (or since the first word of the answer shown), so funds at different prices can be compared. A table beside it gives each fund's change after the answer on screen, and a timeline strip shows the whole press conference. The word being spoken is highlighted in the transcript, a cursor follows it on the chart and the strip, and the chart moves to the answer on air. Clicking an answer plays it from its first word.
 
-Plan, gates and every decision with its evidence: [data/plans/fedtape-v0-plan.md](data/plans/fedtape-v0-plan.md).
-
 ## Quick start
 
 1. `uv sync` (Python 3.11; on Windows with Smart App Control on, see [Windows note](#windows-smart-app-control)).
@@ -51,7 +49,13 @@ The page reads only `data/derived/<date>/` and the raw `audio.wav`, and makes no
 | `youtube_start_test.json` | YouTube Data API live start and end times (Gate 0) | A copy, or `uv run --env-file .env pytest tests/test_youtube_start_time.py` with your own `YOUTUBE_API_KEY` in `.env` |
 | `words.parquet`, `run.json`, `spotcheck.json` | The cached Whisper transcription, its settings, and the Gate 2 listening check | A copy only. Whisper (`transcribe.py`, ~17 min on CPU) isn't bit-for-bit reproducible across machines, so the build uses the logged words, as it does the hand readings |
 
-`fetch.py` can replace the transcript and the IEX file, and their hashes must still match the manifest. Everything else comes from a copy of `data/raw/2026-09-16/`. Keep that folder backed up.
+`fetch.py` can replace the transcript and the IEX file, and their hashes must still match the manifest. Every file marked "a copy" above is attached to the GitHub release [`data-2026-09-16`](../../releases/tag/data-2026-09-16):
+
+```
+gh release download data-2026-09-16 --dir data/raw/2026-09-16
+```
+
+The release holds everything `build.py` needs except the IEX file, which `fetch.py` downloads.
 
 ## How it works
 
@@ -141,7 +145,7 @@ The chart is labelled "IEX-only prices: IEX quote midpoint (lines)".
 - **Tests:** `uv run pytest`. CI runs them on every PR and push to main, but the raw and derived files aren't in git, so tests that need them skip there. Run them locally before each PR.
 - **Mutation testing:** `uv run python tools/mutate.py` checks that the tests fail when the code breaks. It runs every one-line mutant in `tools/mutants.py` against copies outside the repo, which takes about 5 minutes. Add mutants for new code as you write its tests.
 - **Browser script tests:** `tests/test_sync_js.py` and `tests/test_onechart.py` run `sync.js` and `onechart.js` under node on fake pages, each alone and then both together, and skip if node isn't installed. The live checks, pasted into the browser's console on the running page, are `tools/gate6a_check.js` (playing an answer), `tools/gate6b_check.js` (playback sync) and `tools/gate8_check.js` (the chart and the table).
-- **Live recorder:** `record.py` captures audio with QueryPerformanceCounter timing tied to NIST (`clock.py`). It is ready for a live press conference (Gate R in the plan, and [data/plans/oct28-checklist.md](data/plans/oct28-checklist.md)).
+- **Live recorder:** `record.py` captures audio with QueryPerformanceCounter timing tied to NIST (`clock.py`). It is ready for a live press conference.
 - **Keys:** only the YouTube start-time test needs one. Copy `.env.example` to `.env`, fill it in, and run with `uv run --env-file .env ...`.
 
 ### Windows: Smart App Control
@@ -158,4 +162,5 @@ uv sync
 - **Transcript and audio: Board of Governors of the Federal Reserve System, public domain.** The transcript is at https://www.federalreserve.gov/mediacenter/files/FOMCpresconf20260916.pdf. The audio is from the press conference video in the federalreserve.gov player.
 - **Prices:** [Data provided for free by IEX. By accessing or using IEX Historical Data, you agree to the IEX Historical Data Terms of Use.](https://www.iex.io/legal/hist-data-terms) Every price and move in this repo, on the page and in the demo clip comes from IEX HIST only.
 - Network clocks were read from C-SPAN's YouTube VOD and from Internet Archive TV News recordings, for research. No network video or audio is redistributed here.
+- **Code:** MIT, see [LICENSE](LICENSE). The licence covers the code in this repo, not the IEX data it reads.
 - Not investment advice.

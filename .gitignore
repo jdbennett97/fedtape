@@ -18,5 +18,8 @@ data/raw/**
 !data/raw/*/FOMCpresconf*.pdf
 data/derived/
 
+# working notes: the plan and checklists stay local
+data/plans/
+
 # local Claude Code app config (dev server for tools/reader.html)
 .claude/
