@@ -17,6 +17,14 @@ def no_network(monkeypatch):
         monkeypatch.setattr(socket, name, refuse)
 
 
+def utc_clock(utc_ns):
+    """UTC ns -> "18:40:05.113": Python's own reading of a word's time, for the clock the page's Now line prints."""
+    from datetime import datetime, timezone
+
+    d = datetime.fromtimestamp(utc_ns // 10**9, tz=timezone.utc)
+    return f"{d:%H:%M:%S}.{utc_ns % 10**9 // 10**6:03d}"
+
+
 def first_token_starts(model, words):
     """The audio start of each display word's FIRST official token, in page order, walked the way app.word_spans
     maps display words to tokens (shared by test_app.py and test_sync_js.py)."""

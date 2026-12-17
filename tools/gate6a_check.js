@@ -1,6 +1,6 @@
 // Gate 6a live check for the replay page (app.py). Paste into the browser console (or the in-app browser's JS tool,
 // prefixed with `await`) AFTER one real click anywhere on the page: browsers only allow play() after a user gesture.
-// For every chair answer it clicks "Play answer", waits for playback, and records where playback started relative to
+// For every chair answer it clicks its play button, waits for playback, and records where playback started relative to
 // the answer's first word (the first word span's data-t) and how long the click took to start the audio. Then it lists
 // every resource the page loaded and whether any came from another origin. Gate 6a: start within 1 s of the first word,
 // no network calls.
@@ -13,7 +13,7 @@
     setTimeout(() => { audio.removeEventListener(type, f); resolve(null); }, ms);
   });
   const rows = [];
-  for (const button of document.querySelectorAll('.answer button')) {
+  for (const button of document.querySelectorAll('.answer .ft1-play')) {
     const card = button.closest('.answer');
     const first = +card.querySelector('.a-body .w[data-t]').dataset.t;
     audio.pause();
@@ -25,7 +25,7 @@
     const t = audio.currentTime;
     await wait(300);
     rows.push({
-      answer: card.querySelector('.a-head').innerText.split(' · ')[0],
+      answer: button.lastChild.textContent,  // after the icon
       first_word_s: first,
       started_at_s: +t.toFixed(3),
       offset_s: +(t - first).toFixed(3),

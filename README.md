@@ -17,7 +17,7 @@ All six are iShares ETFs.
 
 Every word of the official transcript gets a time in the Fed's audio. That audio time is tied to UTC through the clocks TV networks showed on screen while they aired the press conference. Each of the chair's 18 answers then shows what each fund's price did 10, 30, 60 and 120 seconds after the answer's first word, with the range those moves could take if the clock is off by up to its uncertainty.
 
-The replay page plays the press conference. The word being spoken is highlighted, a cursor follows it on each price chart, and clicking an answer plays it from its first word.
+The replay page plays the press conference next to one price chart. Every fund is a line on that chart, drawn as its change in basis points since the press conference began (or since the first word of the answer shown), so funds at different prices can be compared. A table beside it gives each fund's change after the answer on screen, and a timeline strip shows the whole press conference. The word being spoken is highlighted in the transcript, a cursor follows it on the chart and the strip, and the chart moves to the answer on air. Clicking an answer plays it from its first word.
 
 Plan, gates and every decision with its evidence: [data/plans/fedtape-v0-plan.md](data/plans/fedtape-v0-plan.md).
 
@@ -60,7 +60,7 @@ The page reads only `data/derived/<date>/` and the raw `audio.wav`, and makes no
 3. **Official words pinned to the audio** (`align.py`): `difflib` aligns the official words with Whisper's. 98.1% of the chair's 3,308 words match, and the chair's word error rate is 2.3%. Unmatched words are interpolated between their matched neighbours.
 4. **Clock anchor** (`anchor.py`): audio time to UTC. See below.
 5. **Prices** (`iex.py`, `bars.py`): a stdlib decoder reads IEX's trades and quote updates straight from the compressed feed. It builds 1-second bars and the moves after each answer. Prices are handled in integer 1/10,000 dollars, so the moves are exact.
-6. **Replay page** (`app.py`, `sync.js`): NiceGUI and Plotly. Playback sync runs entirely in the browser.
+6. **Replay page** (`app.py`, `sync.js`, `onechart.js`): NiceGUI and Plotly. `app.py` builds the page once; after that everything runs in the browser. `sync.js` follows the audio (the highlighted word, the transcript) and announces each new word; `onechart.js` draws the chart, the table and the strip, and moves them to that word.
 
 ## The clock anchor
 
@@ -107,7 +107,7 @@ All prices are IEX-only and come from IEX HIST: one exchange's own data, not the
 - **The main line is the midpoint of IEX's own best bid and offer, not the national best bid and offer (NBBO).** The national best bid can't be below IEX's bid, nor the national best offer above IEX's offer. So whenever IEX's spread is 1 cent, the IEX midpoint equals the NBBO midpoint, unless the NBBO is locked or crossed, which IEX data can't show. A move is flagged `wide` when IEX's spread at either end was over 1 cent.
 - **Each move carries an anchor range**: the smallest and largest move as the answer's start shifts across ±1.451 s.
 - **A move is flagged when its window runs into a later turn** (34 of 72 per fund).
-- **Trades are shown alongside as dots.** IEX's trades are sparse, so most trade-based moves would be stale (last trade over 5 s old at one end). That is why the quote midpoint is the main series. Odd lots and extended-hours trades don't set the trade line.
+- **The chart draws the quote midpoint only.** IEX's trades are sparse, so most trade-based moves would be stale (last trade over 5 s old at one end). That is why the midpoint is the line. The build still works out each move from trades too, where odd lots and extended-hours trades don't count. The bid-ask band and the individual trades are not drawn on the chart yet; they come in a later step.
 
 | Fund | IEX spread 1 cent (share of 1-second bar closes on air) | `wide` moves | Quote unchanged over 5 s | Trade line stale |
 |---|---|---|---|---|
@@ -124,7 +124,7 @@ All six had a valid IEX quote at every second on air.
 - **One cent is a coarser step for SHY than for TLT** in yield terms, because SHY's prices react to rates roughly 8 times less.
 - **TIP's spread was often 2 cents**, so a third of its moves are `wide`. Its IEX trades are the sparsest of the six: the median gap between trades from 2:30 to 3:05 PM was 5.3 s, over Gate 1's 5 s limit. It is kept under a written exception, since its quote, the main line, was valid throughout.
 
-Charts are labelled "IEX-only prices: IEX quote midpoint (line), IEX trades (dots)".
+The chart is labelled "IEX-only prices: IEX quote midpoint (lines)".
 
 ## What v0 does not claim
 
@@ -140,7 +140,7 @@ Charts are labelled "IEX-only prices: IEX quote midpoint (line), IEX trades (dot
 
 - **Tests:** `uv run pytest`. CI runs them on every PR and push to main, but the raw and derived files aren't in git, so tests that need them skip there. Run them locally before each PR.
 - **Mutation testing:** `uv run python tools/mutate.py` checks that the tests fail when the code breaks. It runs every one-line mutant in `tools/mutants.py` against copies outside the repo, which takes about 5 minutes. Add mutants for new code as you write its tests.
-- **Playback sync tests:** `tests/test_sync_js.py` runs `sync.js` under node and skips if node isn't installed. The live check is `tools/gate6b_check.js`.
+- **Browser script tests:** `tests/test_sync_js.py` and `tests/test_onechart.py` run `sync.js` and `onechart.js` under node on fake pages, each alone and then both together, and skip if node isn't installed. The live checks, pasted into the browser's console on the running page, are `tools/gate6a_check.js` (playing an answer), `tools/gate6b_check.js` (playback sync) and `tools/gate8_check.js` (the chart and the table).
 - **Live recorder:** `record.py` captures audio with QueryPerformanceCounter timing tied to NIST (`clock.py`). It is ready for a live press conference (Gate R in the plan, and [data/plans/oct28-checklist.md](data/plans/oct28-checklist.md)).
 - **Keys:** only the YouTube start-time test needs one. Copy `.env.example` to `.env`, fill it in, and run with `uv run --env-file .env ...`.
 

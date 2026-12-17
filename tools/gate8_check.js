@@ -1,5 +1,5 @@
-// Step 8 (prototype) live check for the one-chart page. Open http://127.0.0.1:8080/next, click the page once (so the
-// browser lets audio play), then paste this into the console. It drives the real page with the real Plotly and the
+// Gate 8 live check for the replay page (app.py). Open http://127.0.0.1:8080/, click the page once (so the browser
+// lets audio play), then paste this into the console. It drives the real page with the real Plotly and the
 // real audio (tests/test_onechart.py runs the same code on a fake page, tests/onechart_page.js) and returns what it
 // saw; `errors` must be empty. It takes about half a minute.
 //   0. "Zero at" the start of the press conference (the default): on every answer each line crosses the first word at
@@ -194,7 +194,8 @@
   const pts = () => M.symbols.map((sym) => row(sym).querySelector('.pt').textContent).join(' ');
   const cx = gbox.left + xa()._offset + xa().c2p(M.answers[5].t0 + 30000);
   gd.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: cx, clientY: gbox.top + 100 }));
-  await sleep(500);
+  // the column is drawn on the next animation frame, and a hidden or throttled tab has about one a second
+  for (let k = 0; k < 50 && ptHead.textContent === 'pointer'; k++) await sleep(100);
   const p5 = pts(), h5 = ptHead.textContent;
   await P.select(6, false);  // the chart moves; the mouse doesn't
   await sleep(300);
