@@ -569,7 +569,7 @@ def build_model(date, symbols):
             if t0.empty or abs(int(t0.iloc[0].value) - a["t0_ns"]) > 10**6:
                 raise ValueError(f"moves_{sym}.parquet doesn't match the current anchor and words (turn {a['turn']}): "
                                  "re-run `uv run python bars.py`")
-        cards, patches = {}, {}
+        cards, patches, moves = {}, {}, {}
         for a in answers:
             rows = [dict(r._asdict(), tip=tip(r._asdict()) if not r.reason else "")
                     for r in m[m.turn == a["turn"]].sort_values("h_s").itertuples(index=False)]
@@ -578,6 +578,7 @@ def build_model(date, symbols):
             note = (f"The broadcast ended at {et(on_air[1])}; windows that end after it also cover trading after the "
                     "press conference." if a["kind"] == "closing" else "")
             cards[a["turn"]] = moves_card(sym, about, rows, intos, u, note)
+            moves[a["turn"]] = list(zip(rows, intos))  # the rows themselves, for onechart.py's table
             patches[a["turn"]] = patch(rows, a, data, offset, u, intos, len(answers))
         priced = m[m.reason == ""]
         zero = sum(direction(r) == "could be zero" for r in priced.to_dict("records"))
@@ -589,7 +590,8 @@ def build_model(date, symbols):
         mids = (data["quotes"].bid + data["quotes"].ask) / 2
         held = data["quotes"].ts_utc_ns.between(*on_air)
         price = float(mids[held].mean()) if held.any() else float("nan")
-        model["symbols"][sym] = {"about": about, "price": price, "cards": cards, "patches": patches, "counts": counts,
+        model["symbols"][sym] = {"about": about, "price": price, "cards": cards, "patches": patches, "moves": moves,
+                                 "counts": counts,
                                  "figure": figure(sym, about, data, answers, offset, on_air, u, statement,
                                                   config.window_ns(date))}
     return model
